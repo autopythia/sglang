@@ -316,14 +316,40 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
         "Pipeline parallelism is not compatible with overlap schedule"
     )
     if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
-        assert cfg.disaggregation_mode == "prefill", (
-            f"Pipeline parallel {cfg.speculative_algorithm} requires "
-            "disaggregation-mode=prefill"
-        )
-        assert not envs.SGLANG_ENABLE_PP_SPEC.get(), (
-            f"SGLANG_ENABLE_PP_SPEC does not support {cfg.speculative_algorithm} "
-            "PD prefill"
-        )
+        if envs.SGLANG_ENABLE_PP_SPEC.get() and cfg.speculative_algorithm == "DSPARK":
+            assert cfg.disaggregation_mode == "null", (
+                "SGLANG_ENABLE_PP_SPEC is not compatible with --disaggregation-mode"
+            )
+            assert not cfg.speculative_adaptive, (
+                "SGLANG_ENABLE_PP_SPEC is not compatible with --speculative-adaptive"
+            )
+            assert not attn_dp_enabled_of(cfg), (
+                "SGLANG_ENABLE_PP_SPEC is not compatible with attention DP "
+                "(--attn-dp-size)"
+            )
+            assert not cfg.enable_return_routed_experts, (
+                "SGLANG_ENABLE_PP_SPEC is not compatible with "
+                "--enable-return-routed-experts"
+            )
+            from sglang.srt.speculative.ragged_verify import (
+                RaggedVerifyMode,
+                read_ragged_verify_mode,
+            )
+
+            assert read_ragged_verify_mode() is RaggedVerifyMode.STATIC, (
+                "SGLANG_ENABLE_PP_SPEC with DSPARK requires "
+                "SGLANG_RAGGED_VERIFY_MODE=static so every PP stage verifies "
+                "uniform block shapes"
+            )
+        else:
+            assert cfg.disaggregation_mode == "prefill", (
+                f"Pipeline parallel {cfg.speculative_algorithm} requires "
+                "disaggregation-mode=prefill"
+            )
+            assert not envs.SGLANG_ENABLE_PP_SPEC.get(), (
+                f"SGLANG_ENABLE_PP_SPEC does not support {cfg.speculative_algorithm} "
+                "PD prefill"
+            )
     elif cfg.speculative_algorithm is not None:
         assert (
             cfg.speculative_algorithm.upper() == "EAGLE"

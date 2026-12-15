@@ -46,6 +46,22 @@ class PPSpecRelayInput(SpecInput):
         # which are rejected whatever tree shape they hang on.
         self.parents = parents
         self.top_scores = top_scores
+        # Block-verify (DSpark) decode-prep state populated by prepare_for_decode.
+        self.max_top_k: int = 1
+        self.uniform_top_k_value: Optional[int] = None
+        self.nxt_kv_lens_cpu: Optional[torch.Tensor] = None
+        self.nxt_kv_lens_sum: Optional[int] = None
+        self._prepare_batch_seq_lens_cpu_buf: Optional[torch.Tensor] = None
+        self._prepare_cur_kv_lens_cpu_buf: Optional[torch.Tensor] = None
+        self._prepare_nxt_kv_lens_cpu_buf: Optional[torch.Tensor] = None
+        self._prepare_cur_kv_lens_gpu_buf: Optional[torch.Tensor] = None
+        self._prepare_nxt_kv_lens_gpu_buf: Optional[torch.Tensor] = None
+
+    def prepare_for_decode(self, batch) -> None:
+        """Allocate block-verify KV headroom when PP+spec runs DSpark."""
+        from sglang.srt.speculative.dflash_info_v2 import prepare_dflash_decode_batch
+
+        prepare_dflash_decode_batch(self, batch)
 
     def __repr__(self) -> str:
         return (
@@ -73,6 +89,9 @@ class PPSpecRelayInput(SpecInput):
         keep = new_indices_cpu if new_indices_cpu is not None else new_indices.tolist()
         self.rids = [self.rids[i] for i in keep]
         self.tokens = self.tokens[new_indices]
+        if self.nxt_kv_lens_cpu is not None:
+            self.nxt_kv_lens_cpu = self.nxt_kv_lens_cpu[keep]
+            self.nxt_kv_lens_sum = int(self.nxt_kv_lens_cpu.sum().item())
         if self.parents is not None:
             self.parents = self.parents[new_indices]
             self.top_scores = self.top_scores[new_indices]
@@ -86,6 +105,14 @@ class PPSpecRelayInput(SpecInput):
             return
         self.rids = self.rids + list(other.rids)
         self.tokens = torch.cat([self.tokens, other.tokens])
+        if self.nxt_kv_lens_cpu is not None and other.nxt_kv_lens_cpu is not None:
+            self.nxt_kv_lens_cpu = torch.cat(
+                [self.nxt_kv_lens_cpu, other.nxt_kv_lens_cpu]
+            )
+            self.nxt_kv_lens_sum = int(self.nxt_kv_lens_cpu.sum().item())
+        else:
+            self.nxt_kv_lens_cpu = None
+            self.nxt_kv_lens_sum = None
         # A batch merging in from prefill has no topology yet; give it the
         # other side's widths so the rows stay stackable.
         left, right = self._widths(), other._widths()
@@ -136,15 +163,20 @@ class PPSpecRelayInput(SpecInput):
         """This input's rows in another composition's order. Every rid must be
         covered -- the caller is relabelling the same requests, not adding."""
         by_rid = {rid: i for i, rid in enumerate(self.rids)}
-        take = torch.tensor(
-            [by_rid[rid] for rid in rids], dtype=torch.long, device=self.tokens.device
-        )
-        return PPSpecRelayInput(
+        take_cpu = [by_rid[rid] for rid in rids]
+        take = torch.tensor(take_cpu, dtype=torch.long, device=self.tokens.device)
+        out = PPSpecRelayInput(
             rids=list(rids),
             tokens=self.tokens[take],
             parents=None if self.parents is None else self.parents[take],
             top_scores=None if self.top_scores is None else self.top_scores[take],
         )
+        out.max_top_k = self.max_top_k
+        out.uniform_top_k_value = self.uniform_top_k_value
+        if self.nxt_kv_lens_cpu is not None:
+            out.nxt_kv_lens_cpu = self.nxt_kv_lens_cpu[take_cpu]
+            out.nxt_kv_lens_sum = int(out.nxt_kv_lens_cpu.sum().item())
+        return out
 
     def topology(self, *, fallback):
         """The rows' tree shape, as a rectangular pair. ``fallback`` supplies

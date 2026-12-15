@@ -56,10 +56,15 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     draft_uses_compressed_kv_attention,
     resolve_runtime_config,
 )
+from dataclasses import dataclass
+
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
+    DraftBlockResult,
     make_next_draft_input,
 )
+from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     maybe_build_draft_sampler,
 )
@@ -173,6 +178,16 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
+@dataclass
+class _StashedDSparkProposal:
+    """Per-request tail-drafted proposal stashed on the last PP stage until verify."""
+
+    corrected_logits: Optional[torch.Tensor]
+    greedy_mask: torch.Tensor
+    temperatures: torch.Tensor
+    greedy_draft: bool
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -215,6 +230,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "target hidden-state captures are not relayed across pipeline stages."
             )
         self._hosts_draft = pp.is_last_rank
+        self._pp_spec_relay = (
+            pp.world_size > 1 and envs.SGLANG_ENABLE_PP_SPEC.get()
+        )
+        self._pp_stashed_drafts: dict[str, _StashedDSparkProposal] = {}
         if not self._hosts_draft:
             self._publish_draft_weight_update_restriction()
             return
@@ -594,7 +613,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         pp = get_parallel().pp_group
-        if pp.world_size == 1:
+        if pp.world_size == 1 or envs.SGLANG_ENABLE_PP_SPEC.get():
             return
         error = (
             _unsupported_derived_weight_cache_error(self.draft_model)
@@ -609,6 +628,9 @@ class DSparkWorkerV2(BaseSpecWorker):
     def _bind_runtime(self) -> None:
         """Before either graph captures: a megakernel runtime's graph runners replace
         SGLang's, and its target runner records its own epilogue."""
+        if self._pp_spec_relay:
+            self._runtime = None
+            return
         self._runtime = bind_dspark_runtime(self, self.model_runner.model)
         if self._runtime is not None:
             self.model_runner.decode_graph_runner_cls = (
@@ -818,6 +840,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
+        self._pp_stashed_drafts.clear()
         if self._runtime is not None:
             self._runtime.reset_cache()
 
@@ -844,6 +867,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         if not self._hosts_draft:
             return
+        self._pp_stashed_drafts.pop(rid, None)
         self._observers.note_request_finished(rid=rid, natural_stop=natural_stop)
 
     def forward_batch_generation(
@@ -883,6 +907,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:
                 return result
+        if self._pp_spec_relay:
+            return self._forward_decode_pp_relay(batch, on_publish, pp_proxy_tensors)
         return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
@@ -927,6 +953,10 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         # Placing the draft KV reads scheduler-shared tables, which prefill
         # read-done releases once the target forward's own reads end.
+        if self._pp_spec_relay:
+            # Retracted-and-reprefilled requests must never reuse a stale draft.
+            for req in batch.reqs:
+                self._pp_stashed_drafts.pop(req.rid, None)
         placement = self._kv_injector.place_prefill(batch)
         batch_output = self.target_worker.forward_batch_generation(
             batch,
@@ -1524,3 +1554,431 @@ class DSparkWorkerV2(BaseSpecWorker):
         if not self._hosts_draft:
             return None
         return self._verify_planner.confidence_budget_prepare()
+
+    def _pp_build_verify_draft_block(
+        self,
+        *,
+        rids: list[str],
+        verify_ids_2d: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        device,
+    ) -> tuple[DraftBlockResult, list[bool]]:
+        """Assemble per-batch DraftBlockResult from per-rid tail-drafted entries."""
+        bs = len(rids)
+        gamma = self.gamma
+        stashed_rows: list[Optional[_StashedDSparkProposal]] = [
+            self._pp_stashed_drafts.pop(rid, None) for rid in rids
+        ]
+        drafted_flags = [row is not None for row in stashed_rows]
+        draft_tokens = verify_ids_2d[:, 1:].contiguous()
+        all_greedy = sampling_info.facts.all_greedy
+
+        if all_greedy or not any(drafted_flags):
+            return (
+                DraftBlockResult(
+                    draft_tokens=draft_tokens,
+                    corrected_logits=None,
+                    greedy_mask=torch.ones((bs,), dtype=torch.bool, device=device),
+                    temperatures=torch.ones((bs,), dtype=torch.float32, device=device),
+                    greedy_draft=True,
+                ),
+                drafted_flags,
+            )
+
+        first_drafted = next(row for row in stashed_rows if row is not None)
+        greedy_draft = first_drafted.greedy_draft
+        greedy_mask = torch.empty((bs,), dtype=torch.bool, device=device)
+        temperatures = torch.empty((bs,), dtype=torch.float32, device=device)
+        corrected_logits: Optional[torch.Tensor] = None
+        if not greedy_draft:
+            sample_logits = next(
+                (
+                    row.corrected_logits
+                    for row in stashed_rows
+                    if row is not None and row.corrected_logits is not None
+                ),
+                None,
+            )
+            if sample_logits is not None:
+                corrected_logits = torch.zeros(
+                    (bs, gamma, sample_logits.shape[-1]),
+                    dtype=sample_logits.dtype,
+                    device=device,
+                )
+            else:
+                greedy_draft = True
+
+        for i, row in enumerate(stashed_rows):
+            if row is not None:
+                greedy_mask[i] = row.greedy_mask
+                temperatures[i] = row.temperatures
+                if corrected_logits is not None and row.corrected_logits is not None:
+                    corrected_logits[i].copy_(row.corrected_logits)
+            else:
+                greedy_mask[i] = False
+                temperatures[i] = 1.0
+
+        return (
+            DraftBlockResult(
+                draft_tokens=draft_tokens,
+                corrected_logits=corrected_logits,
+                greedy_mask=greedy_mask,
+                temperatures=temperatures,
+                greedy_draft=greedy_draft,
+            ),
+            drafted_flags,
+        )
+
+    def _pp_sample_undrafted_pos0(
+        self,
+        *,
+        target_logits: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        positions_col0: torch.Tensor,
+        bs: int,
+    ) -> torch.Tensor:
+        pos0_logits = target_logits[0 :: self.verify_num_draft_tokens].contiguous()
+        pos0_out = LogitsProcessorOutput(next_token_logits=pos0_logits)
+        return self.model_runner.sampler(
+            pos0_out,
+            sampling_info,
+            return_logprob=False,
+            top_logprobs_nums=[0] * bs,
+            token_ids_logprobs=[None] * bs,
+            positions=positions_col0.contiguous(),
+        ).to(torch.int64)
+
+    def _pp_tail_draft(
+        self,
+        *,
+        batch: ScheduleBatch,
+        accept: BlockAccept,
+        sampling_info: SamplingBatchInfo,
+        bs: int,
+        device,
+    ) -> Optional[torch.Tensor]:
+        """Tail-draft the next round's block on the last PP stage after KV commit."""
+        verify_w = self.verify_num_draft_tokens
+        # prepare_for_decode reserves >= kv_committed_len + 2 * verify_w slots,
+        # guaranteeing [new_seq_lens .. new_seq_lens + verify_w - 1] fit in
+        # req_to_token unless a request is at the hard context-length cap.
+        can_tail_draft = bs > 0 and all(
+            req.kv.kv_allocated_len >= int(req.kv.kv_committed_len) + 2 * verify_w
+            for req in batch.reqs
+        )
+        if not can_tail_draft:
+            for req in batch.reqs:
+                self._pp_stashed_drafts.pop(req.rid, None)
+            return None
+
+        target_model = self.target_worker.model_runner.model
+        seq_lens_backup = batch.seq_lens
+        seq_lens_cpu_backup = batch.seq_lens_cpu
+        seq_lens_sum_backup = batch.seq_lens_sum
+        max_seq_len_host_backup = getattr(batch, "max_seq_len_host", None)
+        try:
+            batch.seq_lens = accept.new_seq_lens
+            if self.draft_model_runner.attn_backend.needs_cpu_seq_lens:
+                new_cpu = accept.new_seq_lens.to("cpu")
+                batch.seq_lens_cpu = new_cpu
+                batch.seq_lens_sum = int(new_cpu.sum())
+            batch.max_seq_len_host = max(
+                (int(req.kv.kv_allocated_len) for req in batch.reqs), default=0
+            )
+            tail_draft_input = make_next_draft_input(
+                bonus_tokens=accept.bonus_tokens,
+                new_seq_lens=accept.new_seq_lens,
+            )
+            anchor_ids = (
+                self._proposer.draft_block_ids_view(
+                    bs=bs, device=accept.new_seq_lens.device
+                )
+                if self._prepare_inputs_once
+                else None
+            )
+            tail_window = alloc_verify_window(
+                batch=batch,
+                bs=bs,
+                device=device,
+                verify_num_draft_tokens=verify_w,
+                block_pos_offsets=self._block_pos_offsets,
+                model_runner=self.model_runner,
+                seq_lens_cpu=batch.seq_lens_cpu,
+                bonus=accept.bonus_tokens.view(-1) if anchor_ids is not None else None,
+                anchor_ids=anchor_ids,
+            )
+            with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
+                proposal = self._proposer.propose(
+                    batch=batch,
+                    draft_input=tail_draft_input,
+                    verify_window=tail_window,
+                    bs=bs,
+                    device=device,
+                    target_model=target_model,
+                    sampling_info=sampling_info,
+                    anchor_prepared=anchor_ids is not None,
+                )
+        finally:
+            batch.seq_lens = seq_lens_backup
+            batch.seq_lens_cpu = seq_lens_cpu_backup
+            batch.seq_lens_sum = seq_lens_sum_backup
+            batch.max_seq_len_host = max_seq_len_host_backup
+
+        draft_block = proposal.draft_block
+        next_chain_2d = (
+            proposal.verify_ids.clone()
+            if proposal.verify_ids is not None
+            else torch.cat(
+                [accept.bonus_tokens.view(bs, 1), draft_block.draft_tokens], dim=1
+            ).contiguous()
+        )
+        keep_logits = (
+            not sampling_info.facts.all_greedy
+            and not draft_block.greedy_draft
+            and draft_block.corrected_logits is not None
+        )
+        for i, req in enumerate(batch.reqs):
+            self._pp_stashed_drafts[req.rid] = _StashedDSparkProposal(
+                corrected_logits=(
+                    draft_block.corrected_logits[i].clone() if keep_logits else None
+                ),
+                greedy_mask=draft_block.greedy_mask[i].clone(),
+                temperatures=draft_block.temperatures[i].clone(),
+                greedy_draft=bool(draft_block.greedy_draft),
+            )
+        return next_chain_2d.reshape(-1)
+
+    def _forward_decode_pp_relay(
+        self,
+        batch: ScheduleBatch,
+        on_publish,
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> GenerationBatchResult:
+        """PP+spec last-stage decode round: verify relayed block -> accept -> commit draft KV -> tail-draft next block."""
+        if batch.forward_mode.is_idle() or batch.batch_size() == 0:
+            if pp_proxy_tensors is not None:
+                self.target_worker.forward_batch_generation(
+                    batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                    capture_hidden_mode=CaptureHiddenMode.FULL,
+                )
+            return self._decode_idle_result(on_publish=on_publish)
+
+        relay = batch.spec_info
+        if not isinstance(relay, PPSpecRelayInput):
+            raise RuntimeError(
+                "PP+spec DSpark decode expected PPSpecRelayInput on batch.spec_info, "
+                f"got {type(relay).__name__}."
+            )
+        live_rids = [req.rid for req in batch.reqs]
+        if relay.rids != live_rids:
+            relay = relay.reindex(live_rids)
+            batch.spec_info = relay
+
+        batch.seq_lens.record_stream(
+            torch.get_device_module(self.device).current_stream()
+        )
+        bs = len(batch.seq_lens)
+        device = self.device
+        prefix_lens = batch.seq_lens
+        verify_w = self.verify_num_draft_tokens
+
+        self._observers.begin_step()
+
+        verify_ids_2d = relay.tokens.to(device=device, dtype=torch.int64).contiguous()
+        draft_tokens = verify_ids_2d[:, 1:].contiguous()
+        draft_input = make_next_draft_input(
+            bonus_tokens=verify_ids_2d[:, 0].contiguous(),
+            new_seq_lens=prefix_lens,
+        )
+        draft_input.max_top_k = relay.max_top_k
+        draft_input.uniform_top_k_value = relay.uniform_top_k_value
+        draft_input.nxt_kv_lens_cpu = relay.nxt_kv_lens_cpu
+        draft_input.nxt_kv_lens_sum = relay.nxt_kv_lens_sum
+
+        window_seq_lens_cpu = (
+            batch.seq_lens_cpu
+            if batch.seq_lens_cpu is not None
+            else relay.nxt_kv_lens_cpu
+        )
+        verify_window = alloc_verify_window(
+            batch=batch,
+            bs=bs,
+            device=device,
+            verify_num_draft_tokens=verify_w,
+            block_pos_offsets=self._block_pos_offsets,
+            model_runner=self.model_runner,
+            seq_lens_cpu=window_seq_lens_cpu,
+        )
+
+        sampling_info = batch.sampling_info
+        facts = sampling_info.facts
+        draft_block, drafted_flags = self._pp_build_verify_draft_block(
+            rids=live_rids,
+            verify_ids_2d=verify_ids_2d,
+            sampling_info=sampling_info,
+            device=device,
+        )
+        all_drafted = all(drafted_flags)
+        any_drafted = any(drafted_flags)
+
+        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d)
+        )
+        host_tree = (
+            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
+        )
+
+        self._verify_executor.begin_simulated_step()
+        with self._observers.segment(InfoSegment.TARGET_VERIFY):
+            target_verify = self._verify_executor.run_non_compact(
+                batch=batch,
+                draft_input=draft_input,
+                verify_ids_2d=verify_ids_2d,
+                verify_window=verify_window,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+        logits_output = target_verify.logits_output
+        can_run_cuda_graph = target_verify.can_run_cuda_graph
+        target_logits, info = verify.adjust(
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
+        )
+        if facts.edits_logits:
+            sampling_info = info
+
+        if any_drafted:
+            accept = self._verify_executor.accept_and_finalize(
+                folded_accept=False,
+                bs=bs,
+                verify_ids_2d=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                layout=None,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                simulate_bonus_sampling_info=None,
+            )
+            if not all_drafted:
+                undrafted_bonus = self._pp_sample_undrafted_pos0(
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                    positions_col0=verify_window.positions_2d[:, 0],
+                    bs=bs,
+                )
+                dmask = torch.tensor(drafted_flags, dtype=torch.bool, device=device)
+                tokens = accept.tokens.clone()
+                tokens[:, 0] = torch.where(dmask, tokens[:, 0], undrafted_bonus)
+                tokens[:, 1:] = torch.where(
+                    dmask.unsqueeze(1), tokens[:, 1:], torch.full_like(tokens[:, 1:], -1)
+                )
+                accept = BlockAccept(
+                    num_correct_drafts=torch.where(
+                        dmask,
+                        accept.num_correct_drafts,
+                        torch.zeros_like(accept.num_correct_drafts),
+                    ),
+                    bonus_tokens=torch.where(dmask, accept.bonus_tokens, undrafted_bonus),
+                    cap_trim_lens=torch.where(
+                        dmask,
+                        accept.cap_trim_lens,
+                        torch.zeros_like(accept.cap_trim_lens),
+                    ),
+                    accept_lens=torch.where(
+                        dmask, accept.accept_lens, torch.ones_like(accept.accept_lens)
+                    ),
+                    new_seq_lens=torch.where(dmask, accept.new_seq_lens, prefix_lens + 1),
+                    tokens=tokens,
+                )
+        else:
+            # First decode round after prefill (degenerate relay rows): accept only
+            # the anchor token and draw the next token directly from position-0 logits.
+            undrafted_bonus = self._pp_sample_undrafted_pos0(
+                target_logits=target_logits,
+                sampling_info=sampling_info,
+                positions_col0=verify_window.positions_2d[:, 0],
+                bs=bs,
+            )
+            tokens = torch.full((bs, verify_w), -1, dtype=torch.int64, device=device)
+            tokens[:, 0] = undrafted_bonus
+            accept = BlockAccept(
+                num_correct_drafts=torch.zeros((bs,), dtype=torch.int32, device=device),
+                bonus_tokens=undrafted_bonus,
+                cap_trim_lens=torch.zeros((bs,), dtype=torch.int32, device=device),
+                accept_lens=torch.ones((bs,), dtype=torch.int32, device=device),
+                new_seq_lens=prefix_lens + 1,
+                tokens=tokens,
+            )
+
+        accept = verify.commit(accept, logits_output=logits_output)
+        if batch.hisparse_coordinator is not None:
+            batch.hisparse_coordinator.commit_spec_accept_lens(
+                batch, accept.accept_lens
+            )
+        self.model_runner.ngram_embedding_manager.update_after_verify(
+            verify_ids_2d=verify_ids_2d,
+            req_pool_indices=batch.req_pool_indices,
+            accept_lens=accept.accept_lens,
+        )
+        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+            sampling_info,
+            next_token_logits=logits_output.next_token_logits,
+            draft_input=draft_input,
+            draft_token_num=verify_w,
+            bs=bs,
+            greedy_mask=draft_block.greedy_mask,
+        )
+        if sampling_mask_capture is not None:
+            logits_output.sampling_mask_output = sampling_mask_capture.build_output(
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
+            )
+        if on_publish is not None:
+            on_publish(accept.new_seq_lens)
+        self._commit_target_mamba_states_after_verify(
+            batch=batch,
+            seq_lens_pre_verify=prefix_lens,
+            seq_lens_post_verify=accept.new_seq_lens,
+            accept_lens=accept.accept_lens,
+        )
+        with self._draft_context():
+            self._verify_executor.commit_hidden(
+                batch=batch,
+                layout=None,
+                hidden_strided=None,
+                verify_window=verify_window,
+                logits_output=logits_output,
+                commit_lens=accept.accept_lens,
+                bs=bs,
+                run_compact=False,
+            )
+        logits_output.hidden_states = None
+
+        next_verify_chain = self._pp_tail_draft(
+            batch=batch,
+            accept=accept,
+            sampling_info=batch.sampling_info,
+            bs=bs,
+            device=device,
+        )
+        next_draft_input = make_next_draft_input(
+            bonus_tokens=accept.bonus_tokens,
+            new_seq_lens=accept.new_seq_lens,
+        )
+        return GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
+            block_accept_lens=self._block_accept_lens(
+                accept=accept, folded_accept=False, bs=bs
+            ),
+            cap_lens=None,
+            can_run_cuda_graph=can_run_cuda_graph,
+            next_draft_input=next_draft_input,
+            next_verify_chain=next_verify_chain,
+            speculative_num_draft_tokens=int(verify_w),
+            new_seq_lens=accept.new_seq_lens,
+        )

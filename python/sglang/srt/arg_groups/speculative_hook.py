@@ -924,10 +924,16 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             )
 
     if cfg.pp_size != 1:
-        if cfg.disaggregation_mode != "prefill":
+        if not (
+            cfg.disaggregation_mode == "prefill"
+            or (
+                envs.SGLANG_ENABLE_PP_SPEC.get()
+                and cfg.disaggregation_mode == "null"
+            )
+        ):
             raise ValueError(
-                "DSpark pipeline parallelism requires PD prefill; "
-                "decode and non-disaggregated serving require pp_size == 1."
+                "DSpark pipeline parallelism requires PD prefill or "
+                "SGLANG_ENABLE_PP_SPEC=1 (non-disaggregated)."
             )
 
     if cfg.speculative_draft_model_path is None:

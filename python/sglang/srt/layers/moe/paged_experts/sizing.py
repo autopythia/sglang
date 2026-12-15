@@ -19,6 +19,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 
 logger = logging.getLogger(__name__)
@@ -285,7 +286,18 @@ class ExpertSlotSizing:
         offset = 0
         for layer, m, k in zip(self.layers, methods, ks):
             offset = m.materialize(layer, k, slab, offset)
-        max_bs = min(k // _router_top_k(layer) for layer, k in zip(self.layers, ks))
+        try:
+            spec = get_spec()
+            width = (
+                int(spec.speculative_num_draft_tokens or 1)
+                if spec.speculative_algorithm
+                else 1
+            )
+        except RuntimeError:
+            width = 1
+        max_bs = min(
+            k // (_router_top_k(layer) * width) for layer, k in zip(self.layers, ks)
+        )
         parallel = _parallel_or_none()
         if parallel is not None and parallel.pp_size > 1:
             t = torch.tensor(max_bs, dtype=torch.int64)

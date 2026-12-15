@@ -189,6 +189,51 @@ class TestDeepSeekV41PP(unittest.TestCase):
         self.assertEqual(bufs["dsv4_cand_blocks"].shape, (8, 2048))
         self.assertNotIn("residual", bufs)
 
+    def test_pp_spec_relay_dspark_chain_lifecycle(self):
+        from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
+
+        t1 = torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23]], dtype=torch.int64)
+        r1 = PPSpecRelayInput(rids=["a", "b"], tokens=t1)
+        r2 = PPSpecRelayInput.degenerate(
+            rids=["c"], bonus_tokens=torch.tensor([30]), num_draft_tokens=4
+        )
+        r1.merge_batch(r2)
+        self.assertEqual(r1.rids, ["a", "b", "c"])
+        self.assertEqual(tuple(r1.tokens.shape), (3, 4))
+        self.assertIsNone(r1.parents)
+        r_rel = PPSpecRelayInput(
+            rids=["b", "a"],
+            tokens=torch.tensor([[200, 201, 202, 203], [100, 101, 102, 103]]),
+        )
+        r1.adopt(r_rel)
+        self.assertEqual(r1.tokens[0].tolist(), [100, 101, 102, 103])
+        self.assertEqual(r1.tokens[1].tolist(), [200, 201, 202, 203])
+        self.assertEqual(r1.tokens[2].tolist(), [30, 0, 0, 0])
+        r_re = r1.reindex(["c", "a"])
+        self.assertEqual(r_re.rids, ["c", "a"])
+        self.assertEqual(r_re.tokens[0, 0].item(), 30)
+        self.assertEqual(r_re.tokens[1, 0].item(), 100)
+        r1.filter_batch(torch.tensor([0, 2]), new_indices_cpu=[0, 2])
+        self.assertEqual(r1.rids, ["a", "c"])
+        self.assertEqual(tuple(r1.tokens.shape), (2, 4))
+
+    def test_dflash_prepare_buffers_generic_device_no_growth(self):
+        from sglang.srt.speculative.dflash_info_v2 import ensure_dflash_prepare_buffers
+
+        holder = SimpleNamespace(
+            _prepare_batch_seq_lens_cpu_buf=None,
+            _prepare_cur_kv_lens_cpu_buf=None,
+            _prepare_nxt_kv_lens_cpu_buf=None,
+            _prepare_cur_kv_lens_gpu_buf=None,
+            _prepare_nxt_kv_lens_gpu_buf=None,
+        )
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        ensure_dflash_prepare_buffers(holder, 1, dev)
+        first_cap = holder._prepare_cur_kv_lens_gpu_buf.numel()
+        for _ in range(30):
+            ensure_dflash_prepare_buffers(holder, 1, dev)
+        self.assertEqual(holder._prepare_cur_kv_lens_gpu_buf.numel(), first_cap)
+
 
 if __name__ == "__main__":
     unittest.main()

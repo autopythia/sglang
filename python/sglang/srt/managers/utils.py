@@ -194,6 +194,10 @@ class GenerationBatchResult:
     # batch.out_cache_loc, so the slots have to travel on the result to survive
     # until the accepted path comes back over the relay.
     spec_verify_out_cache_loc: Optional[torch.Tensor] = None
+    # PP+spec (DSpark): [bs, verify_w] verified token ids on a non-last stage
+    # so Engram history commits the exact accepted tokens when accept_lens
+    # comes back over the relay.
+    spec_verify_ids_2d: Optional[torch.Tensor] = None
 
     # The plan the forward wrote its KV through, when the caller asked for it
     # (`return_iteration_ids`): a speculative worker's own writes into the same

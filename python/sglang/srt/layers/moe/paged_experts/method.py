@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import functools
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Optional
 
@@ -59,6 +61,23 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SUPPRESS_PAGED_EXPERTS: ContextVar[bool] = ContextVar(
+    "_suppress_paged_experts", default=False
+)
+
+
+def paged_experts_suppressed() -> bool:
+    return _SUPPRESS_PAGED_EXPERTS.get()
+
+
+@contextmanager
+def suppress_paged_experts():
+    token = _SUPPRESS_PAGED_EXPERTS.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_PAGED_EXPERTS.reset(token)
 
 
 class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
@@ -540,7 +559,10 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         num_resident=num_resident,
         graphs=not cuda_graph_fully_disabled(),
         auto_size=requested is None,
-        keep_host_store=bool(get_spec().speculative_algorithm),
+        keep_host_store=bool(
+            get_spec().speculative_algorithm
+            and get_spec().speculative_algorithm != "DSPARK"
+        ),
     )
 
 
@@ -596,7 +618,10 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     if get_exec().moe.enable_eplb:
         problems.append("--enable-eplb is not supported")
     spec = get_spec()
-    if spec.speculative_algorithm:
+    if spec.speculative_algorithm == "DSPARK":
+        if (spec.speculative_num_draft_tokens or 0) <= 0:
+            problems.append("DSpark requires speculative_num_draft_tokens > 0")
+    elif spec.speculative_algorithm:
         # NEXTN is normalized to EAGLE before either model is constructed.
         if not (
             is_qwen4_exp(process_model_config().hf_config)

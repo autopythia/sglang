@@ -230,6 +230,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -4086,7 +4087,12 @@ class DeepseekV4Model(nn.Module):
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.hidden_size = config.hidden_size
-        if self.pp_group.is_first_rank:
+        need_dspark_last_rank_embed = (
+            self.pp_group.world_size > 1
+            and self.pp_group.is_last_rank
+            and get_spec().speculative_algorithm == "DSPARK"
+        )
+        if self.pp_group.is_first_rank or need_dspark_last_rank_embed:
             embedding_quant_config = (
                 quant_config
                 if quant_config is not None and quant_config.get_name() == "expert_pack"
@@ -6178,9 +6184,8 @@ class DeepseekV4ForCausalLM(
                                 continue
                             if name.endswith(".bias") and name not in params_dict:
                                 continue
-                            if (
-                                ".embed_tokens." in name
-                                and not self.pp_group.is_first_rank
+                            if ".embed_tokens." in name and isinstance(
+                                self.model.embed_tokens, PPMissingLayer
                             ):
                                 continue
                             if (
@@ -6325,7 +6330,7 @@ class DeepseekV4ForCausalLM(
             "attn_mqa.v_scale",
             "blockscale_swizzled",
         ]
-        if not self.pp_group.is_first_rank:
+        if isinstance(self.model.embed_tokens, PPMissingLayer):
             skipped_checking_patterns.append("embed_tokens")
         if not self.pp_group.is_last_rank:
             skipped_checking_patterns.append("model.norm.")

@@ -1181,6 +1181,7 @@ class ModelRunner:
         memory_pool_config: Optional[MemoryPoolConfig] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
+        defer_paged_experts_size: bool = False,
     ):
         """Allocate KV cache memory pools only (no backends or cuda graphs)."""
         if memory_pool_config is not None:
@@ -1188,8 +1189,10 @@ class ModelRunner:
 
         self.init_kv_cache_configurator(draft_parallel_layout)
         expert_slots = None
-        if get_exec().moe.enable_paged_experts and (
-            get_exec().moe.paged_experts_num_resident in (None, "auto")
+        if (
+            not self.is_draft_worker
+            and get_exec().moe.enable_paged_experts
+            and get_exec().moe.paged_experts_num_resident in (None, "auto")
         ):
             # --paged-experts-num-resident auto: the KV cache first, then the expert slots.
             from sglang.srt.layers.moe.paged_experts.sizing import ExpertSlotSizing
@@ -1200,8 +1203,15 @@ class ModelRunner:
         result = self.kv_cache_configurator.configure(
             pre_model_load_memory=self.pre_model_load_memory
         )
+        self._pending_expert_slots = None
         if expert_slots is not None:
-            expert_slots.size(result.max_total_num_tokens)
+            if defer_paged_experts_size:
+                self._pending_expert_slots = (
+                    expert_slots,
+                    result.max_total_num_tokens,
+                )
+            else:
+                expert_slots.size(result.max_total_num_tokens)
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
         self.req_to_token_pool = result.req_to_token_pool
@@ -1215,6 +1225,14 @@ class ModelRunner:
             self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
 
         self._init_post_memory_pool_components()
+
+    def finalize_paged_experts_sizing(self) -> None:
+        pending = getattr(self, "_pending_expert_slots", None)
+        if pending is None:
+            return
+        self._pending_expert_slots = None
+        expert_slots, max_total_num_tokens = pending
+        expert_slots.size(max_total_num_tokens)
 
     def _init_post_memory_pool_components(self):
         """Post-pool component wiring, split out of alloc_memory_pool so forks
@@ -1671,8 +1689,24 @@ class ModelRunner:
                 shared_experts=shared_experts,
                 quantization=self.model_config.quantization,
             )
+        suppress_pe = (
+            get_exec().moe.enable_paged_experts
+            and self.is_draft_worker
+            and self.spec_algorithm.is_dspark()
+        )
+        pe_ctx = contextlib.nullcontext()
+        if suppress_pe:
+            from sglang.srt.layers.moe.paged_experts.method import (
+                suppress_paged_experts,
+            )
+
+            pe_ctx = suppress_paged_experts()
         try:
-            with self._load_format_scope(draft_load_format), self.model_context():
+            with (
+                self._load_format_scope(draft_load_format),
+                self.model_context(),
+                pe_ctx,
+            ):
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1682,7 +1716,7 @@ class ModelRunner:
                     is_draft_worker=self.is_draft_worker,
                 )
         finally:
-            if get_exec().moe.enable_paged_experts:
+            if get_exec().moe.enable_paged_experts and not suppress_pe:
                 from sglang.srt.layers.moe.paged_experts import expert_cache
 
                 expert_cache.loading_done()

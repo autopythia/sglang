@@ -1250,7 +1250,7 @@ class Scheduler(
         else:
             self.external_corpus_manager = None
 
-    def init_target_memory_pool(self):
+    def init_target_memory_pool(self, *, defer_paged_experts_size: bool = False):
         """Allocate target KV cache pools if they have not been allocated yet."""
         if (
             self.tp_worker.model_runner.memory_pool_config is not None
@@ -1267,12 +1267,13 @@ class Scheduler(
                 self.draft_worker.draft_parallel_layout
                 if self.draft_worker is not None
                 else None
-            )
+            ),
+            defer_paged_experts_size=defer_paged_experts_size,
         )
 
     def init_memory_pools(self):
         """Allocate KV cache pools for target and draft workers."""
-        self.init_target_memory_pool()
+        self.init_target_memory_pool(defer_paged_experts_size=True)
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan reads it.
         kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
@@ -1285,6 +1286,7 @@ class Scheduler(
                 sampling_params_pool=sampling_params_pool,
             )
             self.draft_worker.init_hicache_draft_plan()
+        self.tp_worker.finalize_paged_experts_sizing()
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -6323,7 +6325,10 @@ class Scheduler(
                 # the rebuild below swaps it for this round's verify input, so
                 # hold on to it and put it back once the forward is done.
                 relay_input = batch.spec_info if is_verify_round else None
-                if is_verify_round:
+                is_dspark_pp_verify = (
+                    is_verify_round and batch.spec_algorithm.is_dspark()
+                )
+                if is_verify_round and not is_dspark_pp_verify:
                     # PP+spec decode: every stage rebuilds the same verify
                     # input from relayed per-req state (draft lives on the
                     # last stage only).
@@ -6334,7 +6339,11 @@ class Scheduler(
                     # live on the last stage. The plain tp_worker path already
                     # returns pp_hidden_states_proxy_tensors for relay.
                     self.resolve_forward_inputs(batch, self.future_map)
-                    if is_verify_round:
+                    if is_dspark_pp_verify:
+                        batch_result = self._pp_dspark_verify_non_last(
+                            batch, relay_input, pp_proxy_tensors
+                        )
+                    elif is_verify_round:
                         from sglang.srt.speculative.eagle_utils import (
                             eagle_prepare_for_verify,
                         )

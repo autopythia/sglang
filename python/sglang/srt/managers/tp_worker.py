@@ -424,6 +424,7 @@ class TpModelWorker(BaseTpWorker):
         sampling_params_pool: Optional[SamplingParamsPool] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
+        defer_paged_experts_size: bool = False,
     ):
         """Allocate KV cache pools only (no backends or cuda graphs)."""
         if req_to_token_pool is not None:
@@ -435,15 +436,24 @@ class TpModelWorker(BaseTpWorker):
             self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.model_runner.alloc_memory_pool(
-            memory_pool_config, draft_parallel_layout=draft_parallel_layout
+            memory_pool_config,
+            draft_parallel_layout=draft_parallel_layout,
+            defer_paged_experts_size=defer_paged_experts_size,
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
             mr.sampling_params_pool = self.model_runner.sampling_params_pool
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
             mr.alloc_memory_pool(
-                memory_pool_config, draft_parallel_layout=draft_parallel_layout
+                memory_pool_config,
+                draft_parallel_layout=draft_parallel_layout,
+                defer_paged_experts_size=defer_paged_experts_size,
             )
+
+    def finalize_paged_experts_sizing(self) -> None:
+        self.model_runner.finalize_paged_experts_sizing()
+        for mr in self.model_runner_list[1:]:
+            mr.finalize_paged_experts_sizing()
 
         # Validation
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"

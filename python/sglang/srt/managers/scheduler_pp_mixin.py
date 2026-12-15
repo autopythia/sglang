@@ -178,6 +178,7 @@ class PPBatchMetadata:
     # composition that actually ran the forward.
     fwd_batch: Optional[ScheduleBatch] = None
     verify_out_cache_loc: Optional[torch.Tensor] = None
+    verify_ids_2d: Optional[torch.Tensor] = None
     # Rank-local; never sent over the wire.
     fpm_timing: Optional[FpmTiming] = None
     # First stage only: where the routed experts that come back belong.
@@ -1372,10 +1373,11 @@ class SchedulerPPMixin:
                 # Tail-drafted tree for the next verify round (root = bonus),
                 # with the topology its tokens were arranged by.
                 tensor_dict["spec_next_chain"] = result.next_verify_chain
-                tensor_dict["spec_next_parents"] = result.next_verify_parent_list
-                tensor_dict["spec_next_top_scores"] = (
-                    result.next_verify_top_scores_index
-                )
+                if result.next_verify_parent_list is not None:
+                    tensor_dict["spec_next_parents"] = result.next_verify_parent_list
+                    tensor_dict["spec_next_top_scores"] = (
+                        result.next_verify_top_scores_index
+                    )
 
         # Draft extend runs only on the last stage, but every rank needs its relayed
         # output to fill PD auxiliary buffers.
@@ -1644,6 +1646,7 @@ class SchedulerPPMixin:
                 live_rids,
                 mb_metadata.verify_out_cache_loc,
                 pp_outputs,
+                verify_ids_2d=mb_metadata.verify_ids_2d,
             )
             if live_rids == fwd_rids:
                 batch.seq_lens = new_seq_lens
@@ -1701,7 +1704,7 @@ class SchedulerPPMixin:
                 dsa_topk_indices=pp_outputs.tensors.get("draft_dsa_topk_indices"),
             )
             batch.spec_info = next_draft_input
-        elif batch.spec_algorithm.is_dspark():
+        elif batch.spec_algorithm.is_dspark() and not self._pp_spec_relay:
             from sglang.srt.speculative.dspark_components.dspark_draft import (
                 make_next_draft_input,
             )
@@ -1800,11 +1803,24 @@ class SchedulerPPMixin:
         live_rids: List[str],
         verify_out_cache_loc: Optional[torch.Tensor],
         pp_outputs,
+        *,
+        verify_ids_2d: Optional[torch.Tensor] = None,
     ) -> None:
         """Commit relayed recurrent state, then compact tree KV when present.
 
         Must run before the live batch advances ``seq_lens``.
         """
+        if (
+            not self.pp_group.is_last_rank
+            and verify_ids_2d is not None
+            and not fwd_batch.forward_mode.is_idle()
+        ):
+            accept_lens = pp_outputs["spec_accept_lens"].to(verify_ids_2d.device)
+            self.tp_worker.model_runner.ngram_embedding_manager.update_after_verify(
+                verify_ids_2d=verify_ids_2d,
+                req_pool_indices=fwd_batch.req_pool_indices.to(verify_ids_2d.device),
+                accept_lens=accept_lens,
+            )
         accept_index = pp_outputs.tensors.get("spec_accept_index")
         if accept_index is None or fwd_batch.forward_mode.is_idle():
             return
@@ -2037,6 +2053,109 @@ class SchedulerPPMixin:
             seq_lens_sum=batch.seq_lens_sum,
             seq_lens_cpu=batch.seq_lens_cpu,
         )
+
+    def _pp_dspark_verify_non_last(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        relay_input,
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> GenerationBatchResult:
+        """Run DSpark target-only uniform block verify on a non-last PP stage."""
+        bs = batch.batch_size()
+        if batch.forward_mode.is_idle() or bs == 0:
+            return self.tp_worker.forward_batch_generation(
+                batch, pp_proxy_tensors=pp_proxy_tensors
+            )
+
+        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+        from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            alloc_verify_window,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_verify import (
+            candidate_request_length_bound,
+            target_model_type,
+        )
+
+        live_rids = [req.rid for req in batch.reqs]
+        if relay_input.rids != live_rids:
+            relay_input = relay_input.reindex(live_rids)
+        verify_w = int(get_spec().speculative_num_draft_tokens)
+        device = self.device
+        verify_ids_2d = relay_input.tokens.to(
+            device=device, dtype=torch.int64
+        ).contiguous()
+        block_pos_offsets = getattr(self, "_pp_dspark_block_pos_offsets", None)
+        if (
+            block_pos_offsets is None
+            or block_pos_offsets.shape[-1] != verify_w
+            or block_pos_offsets.device != torch.device(device)
+        ):
+            block_pos_offsets = torch.arange(
+                verify_w, dtype=torch.int64, device=device
+            ).unsqueeze(0)
+            self._pp_dspark_block_pos_offsets = block_pos_offsets
+
+        model_runner = self.tp_worker.model_runner
+        window_seq_lens_cpu = (
+            batch.seq_lens_cpu
+            if batch.seq_lens_cpu is not None
+            else getattr(relay_input, "nxt_kv_lens_cpu", None)
+        )
+        with self._forward_isolation(batch, overlap=False):
+            verify_window = alloc_verify_window(
+                batch=batch,
+                bs=bs,
+                device=device,
+                verify_num_draft_tokens=verify_w,
+                block_pos_offsets=block_pos_offsets,
+                model_runner=model_runner,
+                seq_lens_cpu=window_seq_lens_cpu,
+            )
+            verify_input = DFlashVerifyInput(
+                draft_token=verify_ids_2d.reshape(-1),
+                positions=verify_window.positions_2d.reshape(-1),
+                draft_token_num=verify_w,
+                custom_mask=None,
+                capture_hidden_mode=CaptureHiddenMode.NULL,
+                live_seq_lens_cpu=batch.seq_lens_cpu,
+                iteration_ids=verify_window.iteration_ids,
+            )
+            batch.out_cache_loc = verify_window.verify_cache_loc
+            if batch.hisparse_coordinator is not None:
+                batch.hisparse_coordinator.prepare_spec_verify(batch)
+            attn_backend = model_runner.attn_backend
+            self_adds = hasattr(
+                attn_backend, "make_forward_metadata_from_raw_verify"
+            )
+            if getattr(attn_backend, "needs_cpu_seq_lens", True) and not self_adds:
+                if batch.seq_lens_cpu is not None:
+                    batch.seq_lens_cpu = batch.seq_lens_cpu + verify_w
+                    batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                elif getattr(relay_input, "nxt_kv_lens_cpu", None) is not None:
+                    batch.seq_lens_cpu = relay_input.nxt_kv_lens_cpu
+                    batch.seq_lens_sum = int(relay_input.nxt_kv_lens_sum)
+            if (
+                verify_input.live_seq_lens_cpu is None
+                and target_model_type(self.tp_worker) == "deepseek_v41"
+            ):
+                verify_input.candidate_max_seq_len_upper_bound = (
+                    candidate_request_length_bound(batch.reqs, verify_w)
+                )
+            verify_forward_batch, can_run_cuda_graph = (
+                verify_input.prepare_for_verify(batch, self.tp_worker)
+            )
+            verify_forward_batch.mark_forward_metadata_ready()
+            batch_result = self.tp_worker.forward_batch_generation(
+                batch=None,
+                forward_batch=verify_forward_batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                is_verify=True,
+            )
+        batch_result.can_run_cuda_graph = can_run_cuda_graph
+        batch_result.spec_verify_out_cache_loc = verify_forward_batch.out_cache_loc
+        batch_result.spec_verify_ids_2d = verify_ids_2d.clone()
+        return batch_result
 
     def _pp_send_output_to_next_stage(
         self: Scheduler,
@@ -2346,6 +2465,7 @@ class SchedulerPPMixin:
                     ),
                     fwd_batch=_pp_snapshot_forward_batch(cur_batch),
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
+                    verify_ids_2d=result.spec_verify_ids_2d,
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),
                     forward_launch=result.forward_launch,
