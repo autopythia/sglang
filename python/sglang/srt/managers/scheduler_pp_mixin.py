@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
@@ -235,9 +236,22 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+        from sglang.srt.managers.pp_cpu_turbo import PPCpuTurbo
+
+        _pp_turbo = PPCpuTurbo.maybe_create(get_parallel().pp_rank)
+        _pp_timing = os.environ.get("SGLANG_PP_TIMING", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        _t_acc = {}
+        _t_steps = 0
+        _t_nonempty = 0
+        _t_last_log = time.perf_counter()
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
+                _t0 = time.perf_counter() if _pp_timing else 0.0
                 self.increment_scheduler_iterations()
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
@@ -249,11 +263,13 @@ class SchedulerPPMixin:
                 with torch.profiler.record_function("recv_requests"):
                     recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
+                _t1 = time.perf_counter() if _pp_timing else 0.0
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
                     with torch.profiler.record_function("send_reqs_to_next_stage"):
                         self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
+                _t2 = time.perf_counter() if _pp_timing else 0.0
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     batch = None
                     if self.pause_state.may_launch():
@@ -267,9 +283,13 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                _t3 = time.perf_counter() if _pp_timing else 0.0
                 if cur_batch:
                     server_is_idle = False
+                    if _pp_turbo is not None:
+                        _pp_turbo.touch()
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                _t4 = time.perf_counter() if _pp_timing else 0.0
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
@@ -287,6 +307,7 @@ class SchedulerPPMixin:
                         )
                     )
                 self._pp_commit_proxy_send_work()
+                _t5 = time.perf_counter() if _pp_timing else 0.0
                 if cur_batch:
                     result, self.launch_event = self._pp_launch_batch(
                         mb_id,
@@ -295,6 +316,7 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                _t6 = time.perf_counter() if _pp_timing else 0.0
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -302,6 +324,7 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
+                _t7 = time.perf_counter() if _pp_timing else 0.0
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
                     process_target = self.mbs[next_mb_id]
@@ -316,9 +339,11 @@ class SchedulerPPMixin:
                             next_batch_result,
                         )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                _t8 = time.perf_counter() if _pp_timing else 0.0
                 if not self.pp_group.is_last_rank:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
+                _t9 = time.perf_counter() if _pp_timing else 0.0
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()
@@ -330,6 +355,53 @@ class SchedulerPPMixin:
                 # `self.last_batch` is the one reloaded for this micro-batch, so
                 # pass the batch this iteration launched.
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
+                if _pp_timing and not server_is_idle:
+                    _t10 = time.perf_counter()
+                    for _k, _v in (
+                        ("recv_req", _t1 - _t0),
+                        ("send_req", _t2 - _t1),
+                        ("get_next", _t3 - _t2),
+                        ("recv_prx", _t4 - _t3),
+                        ("pre_wait", _t5 - _t4),
+                        ("launch", _t6 - _t5),
+                        ("out_comm", _t7 - _t6),
+                        ("d2h_proc", _t8 - _t7),
+                        ("send_prx", _t9 - _t8),
+                        ("tail", _t10 - _t9),
+                        ("total", _t10 - _t0),
+                    ):
+                        _t_acc[_k] = _t_acc.get(_k, 0.0) + _v
+                    _t_steps += 1
+                    if cur_batch is not None:
+                        _t_nonempty += 1
+                    if _t_nonempty >= 40 and (_t10 - _t_last_log) >= 2.0:
+                        _n = max(_t_nonempty, 1)
+                        _parts = " ".join(
+                            f"{k}={_t_acc.get(k, 0.0) / _n * 1000:.2f}"
+                            for k in (
+                                "total",
+                                "recv_req",
+                                "send_req",
+                                "get_next",
+                                "recv_prx",
+                                "pre_wait",
+                                "launch",
+                                "out_comm",
+                                "d2h_proc",
+                                "send_prx",
+                                "tail",
+                            )
+                        )
+                        logger.info(
+                            "PP_TIMING(ms/nonempty_mb, n=%d, iters=%d): %s",
+                            _t_nonempty,
+                            _t_steps,
+                            _parts,
+                        )
+                        _t_acc.clear()
+                        _t_steps = 0
+                        _t_nonempty = 0
+                        _t_last_log = _t10
 
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
