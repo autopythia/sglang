@@ -6,6 +6,7 @@ import functools
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import is_dataclass, replace
 from types import SimpleNamespace
 from typing import Optional
 
@@ -94,12 +95,17 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         graphs: bool = False,
         auto_size: bool = False,
         keep_host_store: bool = False,
+        ep_size: int = 1,
+        ep_start: int = 0,
     ):
         torch.nn.Module.__init__(self)
         self.base_method = base_method
         self.format = expert_format
         self.num_experts = num_experts
         self.num_resident = num_resident
+        self.ep_size = int(ep_size)
+        self.ep_start = int(ep_start)
+        self.ep_end = self.ep_start + self.num_experts
         self.host_rows = (
             num_experts  # experts in pinned host rows: fewer on the disk tier
         )
@@ -201,14 +207,19 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                     stacked, loaded_weight, weight_name, shard_id, *rest, **kwargs
                 )
                 return
+            eid = int(expert_id)
+            if self.ep_size > 1:
+                if eid < self.ep_start or eid >= self.ep_end:
+                    return
+                eid -= self.ep_start
             write = functools.partial(
                 load_row, param, loaded_weight, weight_name, shard_id
             )
             if _can_defer(loaded_weight) and loads.defer(
-                int(expert_id), name, write, loaded_weight
+                eid, name, write, loaded_weight
             ):
                 return
-            write(self._table(name)[expert_id : expert_id + 1])
+            write(self._table(name)[eid : eid + 1])
 
         return weight_loader
 
@@ -363,6 +374,14 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             )
         if config is None:
             config = runner_config(self.moe_runner_config, self.num_resident)
+        if self.ep_size > 1 and is_dataclass(config):
+            config = replace(
+                config,
+                num_experts=self.num_resident,
+                num_local_experts=self.num_resident,
+                ep_size_override=1,
+                ep_rank_override=0,
+            )
         self.base_method.create_moe_runner(layer=layer, moe_runner_config=config)
         self.runner = runner_of(self.base_method, layer)
 
@@ -412,6 +431,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 residency=residency,
                 contract=self.contract,
                 routed_scaling_factor=self.routed_scaling_factor,
+                ep_size=self.ep_size,
+                ep_start=self.ep_start,
             )
         self.executor = EagerExecutor(
             base_method=self.format.runner_method(self.base_method),
@@ -421,12 +442,40 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             num_experts=self.num_experts,
             routed_scaling_factor=self.routed_scaling_factor,
             device_residency=residency,
+            ep_size=self.ep_size,
+            ep_start=self.ep_start,
         )
 
     def apply(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         if self._fully_resident:
+            if self.ep_size > 1 and getattr(
+                getattr(layer, "dispatcher", None), "skip_local_expert_mapping", False
+            ):
+                topk_output = dispatch_output.topk_output
+                local_ids = topk_output.topk_ids - self.ep_start
+                valid_local = (local_ids >= 0) & (local_ids < self.num_experts)
+                outside = (
+                    self.num_resident
+                    if getattr(self.contract, "drops_outside", False)
+                    else 0
+                )
+                mapped_ids = torch.where(
+                    valid_local,
+                    local_ids,
+                    torch.full_like(local_ids, outside),
+                )
+                mapped_w = torch.where(
+                    valid_local,
+                    topk_output.topk_weights,
+                    torch.zeros_like(topk_output.topk_weights),
+                )
+                dispatch_output = dispatch_output._replace(
+                    topk_output=topk_output._replace(
+                        topk_ids=mapped_ids, topk_weights=mapped_w
+                    )
+                )
             out = self.format.runner_method(self.base_method).apply(
                 layer=layer, dispatch_output=dispatch_output
             )
@@ -534,6 +583,13 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
     expert_format = format_for(layer, base_method)
     check_paged_experts_compat(layer=layer, expert_format=expert_format)
     num_experts = layer.num_local_experts
+    ep_size = getattr(layer, "moe_ep_size", 1)
+    ep_start = (
+        getattr(layer, "_expert_storage_rank", 0)
+        * getattr(layer, "_num_local_routed", num_experts)
+        if ep_size > 1
+        else 0
+    )
     requested = _requested_num_resident()  # None: auto
     num_resident = min(
         requested if requested is not None else _router_top_k(layer), num_experts
@@ -544,7 +600,8 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         # even when multiple entries would ultimately select the same expert.
         spec = get_spec()
         width = spec.speculative_num_draft_tokens if spec.speculative_algorithm else 1
-        entries = _router_top_k(layer) * width
+        dp_scale = getattr(get_parallel(), "attn_dp_size", 1)
+        entries = _router_top_k(layer) * width * dp_scale
         if num_resident < entries:
             raise RuntimeError(
                 f"Paged experts: a full decode graph needs at least {entries} expert "
@@ -563,6 +620,8 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
             get_spec().speculative_algorithm
             and get_spec().speculative_algorithm != "DSPARK"
         ),
+        ep_size=ep_size,
+        ep_start=ep_start,
     )
 
 
@@ -604,16 +663,22 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     problems = []
     num_resident = _requested_num_resident()
     parallel = get_parallel()
-    for name in ("tp_size", "ep_size", "dp_size"):
-        if getattr(parallel, name) > 1:
-            problems.append(f"--{name.replace('_', '-')} must be 1")
-    if parallel.pp_size > 1 and (
+    ep_size = getattr(parallel, "ep_size", 1)
+    moe_tp_size = getattr(
+        parallel, "moe_tp_size", parallel.tp_size // max(ep_size, 1)
+    )
+    if moe_tp_size > 1:
+        problems.append(
+            "intra-expert tensor parallelism (moe_tp_size > 1) is not supported; "
+            "use --ep-size == --tp-size (with --attn-dp-size == --tp-size when attn_tp=1)"
+        )
+    if (parallel.pp_size > 1 or ep_size > 1) and (
         get_exec().moe.paged_experts_enable_disk
         or get_exec().moe.paged_experts_host_memory_gb is not None
     ):
         problems.append(
             "--paged-experts-enable-disk and --paged-experts-host-memory-gb are not "
-            "supported with --pp-size > 1"
+            "supported with --pp-size > 1 or --ep-size > 1"
         )
     if get_exec().moe.enable_eplb:
         problems.append("--enable-eplb is not supported")

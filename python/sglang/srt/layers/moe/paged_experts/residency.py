@@ -126,6 +126,8 @@ class DeviceResidency:
     buffers of its page-in plan. Slots start holding experts 0..K-1, like ``LRUPolicy``."""
 
     def __init__(self, num_experts: int, num_slots: int, device):
+        self.num_experts = num_experts
+        self.num_slots = num_slots
         i32 = dict(dtype=torch.int32, device=device)
         self.step = torch.zeros(1, **i32)
         self.slot_expert = torch.arange(num_slots, **i32)

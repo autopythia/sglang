@@ -39,6 +39,8 @@ class EagerExecutor:
         num_experts: int,
         routed_scaling_factor: float,
         device_residency: Optional[DeviceResidency] = None,
+        ep_size: int = 1,
+        ep_start: int = 0,
     ):
         self.base_method = base_method
         self.store = store
@@ -48,6 +50,8 @@ class EagerExecutor:
         self.routed_scaling_factor = routed_scaling_factor
         # Shared with a DeviceExecutor, whose steps (and graph replays) move it on the GPU.
         self.device_residency = device_residency
+        self.ep_size = int(ep_size)
+        self.ep_start = int(ep_start)
 
     def run(self, layer, dispatch_output):
         r = self.device_residency
@@ -71,10 +75,18 @@ class EagerExecutor:
 
         topk_output = dispatch_output.topk_output
         topk_ids = topk_output.topk_ids
+        if self.ep_size > 1 and getattr(
+            getattr(layer, "dispatcher", None), "skip_local_expert_mapping", False
+        ):
+            local_ids = topk_ids - self.ep_start
+            valid_local = (local_ids >= 0) & (local_ids < self.num_experts)
+            topk_ids = torch.where(
+                valid_local, local_ids, torch.full_like(local_ids, -1)
+            )
         # Routed entries per expert (padding at index E), read with the device residency
         # state in one sync.
         ids = topk_ids.flatten().long()
-        ids = ids.masked_fill(ids < 0, self.num_experts)
+        ids = ids.masked_fill((ids < 0) | (ids >= self.num_experts), self.num_experts)
         counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=ids.device)
         counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
         r = self.device_residency
@@ -152,6 +164,8 @@ class DeviceExecutor:
         residency: DeviceResidency,
         contract: RunnerContract,
         routed_scaling_factor: float,
+        ep_size: int = 1,
+        ep_start: int = 0,
     ):
         self.base_method = base_method
         self.store = store
@@ -161,6 +175,8 @@ class DeviceExecutor:
         # The next MoE layer's pre-copy, launched after this layer's gather; set by
         # ``precopy.install``.
         self.precopy_next = None
+        self.ep_size = int(ep_size)
+        self.ep_start = int(ep_start)
 
     def run(self, layer, dispatch_output):
         from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
@@ -170,10 +186,21 @@ class DeviceExecutor:
         join(r)  # a pre-copy into this layer finishes before its decide
         topk_output = dispatch_output.topk_output
         topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
+        valid_local = None
+        if self.ep_size > 1 and getattr(
+            getattr(layer, "dispatcher", None), "skip_local_expert_mapping", False
+        ):
+            local_ids = topk_ids - self.ep_start
+            valid_local = (local_ids >= 0) & (local_ids < r.num_experts)
+            decide_ids = torch.where(
+                valid_local, local_ids, torch.full_like(local_ids, -1)
+            )
+        else:
+            decide_ids = topk_ids
         run_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         run_w = torch.empty(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
         paged_experts_decide(
-            topk_ids.flatten().to(torch.int32),
+            decide_ids.flatten().to(torch.int32),
             topk_weights.flatten().to(torch.float32),
             r.step,
             r.slot_expert,
@@ -188,7 +215,10 @@ class DeviceExecutor:
         if r.stat_misses is not None:
             r.stat_misses.add_(r.count)
             r.stat_steps.add_(1)
-            r.stat_routed.add_(topk_ids.numel())
+            if valid_local is not None:
+                r.stat_routed.add_(valid_local.to(torch.int64).sum())
+            else:
+                r.stat_routed.add_(topk_ids.numel())
         self.store.gather(src=r.src, dst=r.dst, count=r.count)
         if not torch.cuda.is_current_stream_capturing():
             # Not a graph replay: page in what the gather left on disk before the GEMM.
@@ -200,6 +230,14 @@ class DeviceExecutor:
             and not is_in_breakable_cuda_graph()
         ):
             pre.launch(dispatch_output.hidden_states)
+        if (
+            valid_local is not None
+            and self.contract.combines
+            and getattr(self.contract, "drops_outside", False)
+        ):
+            run_ids = torch.where(
+                valid_local, run_ids, torch.full_like(run_ids, r.num_slots)
+            )
         # Every routed expert is now resident; padding got slot 0 and weight 0.
         wave_output = dispatch_output._replace(
             topk_output=topk_output._replace(

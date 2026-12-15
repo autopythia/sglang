@@ -71,6 +71,11 @@ class MoeRunnerConfig:
     # Request FP32 SiLU/multiply intermediates until FP8 quantization.
     # False preserves backend defaults, including their existing FP32 paths.
     silu_mul_keep_fp32: bool = False
+    # Optional EP override when a wrapper (e.g. paged_experts) remaps global
+    # expert IDs into a local [0, K) slot table while keeping the layer's true
+    # moe_ep_size for dispatch/combine all-reduce.
+    ep_size_override: Optional[int] = None
+    ep_rank_override: Optional[int] = None
 
     # The MoE placement a fused func needs is the layer's own, not the
     # deployment's: DWDP's `FusedMoE.bind_full_expert_weights` collapses a
@@ -86,10 +91,14 @@ class MoeRunnerConfig:
 
     @property
     def moe_ep_size(self) -> int:
+        if self.ep_size_override is not None:
+            return self.ep_size_override
         return self._layer_placement("moe_ep_size")
 
     @property
     def moe_ep_rank(self) -> int:
+        if self.ep_rank_override is not None:
+            return self.ep_rank_override
         return self._layer_placement("moe_ep_rank")
 
     def _layer_placement(self, name: str) -> int:

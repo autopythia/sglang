@@ -295,11 +295,15 @@ class ExpertSlotSizing:
             )
         except RuntimeError:
             width = 1
-        max_bs = min(
-            k // (_router_top_k(layer) * width) for layer, k in zip(self.layers, ks)
-        )
         parallel = _parallel_or_none()
-        if parallel is not None and parallel.pp_size > 1:
+        dp_scale = getattr(parallel, "attn_dp_size", 1) if parallel is not None else 1
+        max_bs = min(
+            k // (_router_top_k(layer) * width * dp_scale)
+            for layer, k in zip(self.layers, ks)
+        )
+        if parallel is not None and (
+            parallel.pp_size > 1 or getattr(parallel, "ep_size", 1) > 1
+        ):
             t = torch.tensor(max_bs, dtype=torch.int64)
             torch.distributed.all_reduce(
                 t,
@@ -350,11 +354,14 @@ class ExpertSlotSizing:
         )
         mamba = f"; {self.mamba_text}" if self.mamba_slots else ""
         parallel = _parallel_or_none()
-        pp_tag = (
-            f"[PP rank {parallel.pp_rank}/{parallel.pp_size}] "
-            if parallel is not None and parallel.pp_size > 1
-            else ""
-        )
+        rank_tags = []
+        if parallel is not None and parallel.pp_size > 1:
+            rank_tags.append(f"PP {parallel.pp_rank}/{parallel.pp_size}")
+        if parallel is not None and getattr(parallel, "ep_size", 1) > 1:
+            rank_tags.append(
+                f"EP {getattr(parallel, 'moe_ep_rank', 0)}/{parallel.ep_size}"
+            )
+        pp_tag = f"[{' '.join(rank_tags)}] " if rank_tags else ""
         full_tag = (
             " (all resident; host store released)"
             if all(k == e for k, e in zip(ks, num_experts))

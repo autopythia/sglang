@@ -1847,14 +1847,25 @@ class TestPPAndFlashInferMxfp4(CustomTestCase):
         decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
         graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
 
-        def _check(pp_size=3, tp_size=1, enable_disk=False, host_gb=None):
+        def _check(
+            pp_size=3,
+            tp_size=1,
+            ep_size=1,
+            dp_size=1,
+            enable_disk=False,
+            host_gb=None,
+        ):
             moe.paged_experts_enable_disk = enable_disk
             moe.paged_experts_host_memory_gb = host_gb
             with (
                 patch(
                     method + "get_parallel",
                     return_value=SimpleNamespace(
-                        tp_size=tp_size, ep_size=1, pp_size=pp_size, dp_size=1
+                        tp_size=tp_size,
+                        ep_size=ep_size,
+                        moe_tp_size=tp_size // ep_size,
+                        pp_size=pp_size,
+                        dp_size=dp_size,
                     ),
                 ),
                 patch(
@@ -1891,14 +1902,80 @@ class TestPPAndFlashInferMxfp4(CustomTestCase):
 
         # PP=3 with TP=EP=DP=1 passes
         _check(pp_size=3, tp_size=1)
-        # TP>1 is still rejected
-        with self.assertRaisesRegex(RuntimeError, "--tp-size must be 1"):
+        # EP=3 with DP=3 (moe_tp_size == 1) passes
+        _check(pp_size=1, tp_size=3, ep_size=3, dp_size=3)
+        # Intra-expert TP (moe_tp_size > 1) is rejected
+        with self.assertRaisesRegex(RuntimeError, "moe_tp_size > 1"):
             _check(pp_size=3, tp_size=2)
-        # Disk tier / host_memory_gb rejected under PP>1
+        # Disk tier / host_memory_gb rejected under PP>1 or EP>1
         with self.assertRaisesRegex(RuntimeError, "not supported with --pp-size > 1"):
             _check(pp_size=3, tp_size=1, enable_disk=True)
         with self.assertRaisesRegex(RuntimeError, "not supported with --pp-size > 1"):
             _check(pp_size=3, tp_size=1, host_gb=100.0)
+        with self.assertRaisesRegex(RuntimeError, "not supported with --pp-size > 1"):
+            _check(pp_size=1, tp_size=3, ep_size=3, dp_size=3, enable_disk=True)
+
+    def test_ep_gt_1_sum_of_paged_ranks_matches_global_reference(self):
+        """Summing EP ranks whose PagedExpertsMoEMethod each pages E//ep_size local experts
+        with global topk_ids (skip_local_expert_mapping=True) matches the full reference."""
+        ep_size = 2
+        local_e = E // ep_size
+        k_local = min(K, local_e - 1)
+        torch.manual_seed(123)
+        full = {name: torch.randn(E, H, H) for name in ("w13_weight", "w2_weight")}
+
+        class _Base(_LinearMoE):
+            def create_weights(self, layer, num_experts, **kwargs):
+                for name in full:
+                    param = torch.nn.Parameter(
+                        torch.zeros((num_experts, H, H)), requires_grad=False
+                    )
+                    layer.register_parameter(name, param)
+
+        def _load_one(param, loaded_weight, weight_name, shard_id, expert_id):
+            param.data[expert_id].copy_(loaded_weight)
+
+        ranks = []
+        for ep_rank in range(ep_size):
+            ep_start = ep_rank * local_e
+            m = PagedExpertsMoEMethod(
+                base_method=_Base(),
+                expert_format=UnquantizedFormat(),
+                num_experts=local_e,
+                num_resident=k_local,
+                graphs=False,
+                ep_size=ep_size,
+                ep_start=ep_start,
+            )
+            layer = torch.nn.Module()
+            layer.weight_load_method = None
+            layer.num_local_experts = local_e
+            layer._num_local_routed = local_e
+            layer._num_global_routed = E
+            layer._expert_storage_rank = ep_rank
+            layer.moe_ep_size = ep_size
+            layer.moe_ep_rank = ep_rank
+            layer.top_k = TOP_K
+            layer.quant_method = m
+            layer.dispatcher = SimpleNamespace(skip_local_expert_mapping=True)
+            layer._weight_loader_impl = _load_one
+            _create(m, layer, CONTRACTS[1])  # combining + drops_outside
+            for name, table in full.items():
+                param = getattr(layer, name)
+                for e in range(E):
+                    param.weight_loader(param, table[e], name, "w1", expert_id=e)
+            _load(m, layer)
+            ranks.append((m, layer))
+
+        for num_tokens in (1, 4, 16):
+            d = _step(num_tokens)
+            summed = sum(
+                m.apply(layer=layer, dispatch_output=d).hidden_states
+                for m, layer in ranks
+            )
+            torch.testing.assert_close(
+                summed, _reference(SimpleNamespace(**full), d), atol=1e-4, rtol=1e-4
+            )
 
     def test_fully_resident_fast_path_releases_store_and_matches_unpaged(self):
         method, layer, full = _paged_layer(num_resident=E, top_k=TOP_K)

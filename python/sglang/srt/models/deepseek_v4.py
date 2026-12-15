@@ -4102,7 +4102,7 @@ class DeepseekV4Model(nn.Module):
                 os.environ.get("SGLANG_DSV4_OFFLOAD_EMBED_UVA", "0").strip().lower()
                 in ("1", "true", "yes")
                 and _is_cuda
-                and get_parallel().tp_size == 1
+                and get_parallel().attn_tp_size == 1
                 and embedding_quant_config is None
             ):
                 self.embed_tokens = UvaOffloadEmbedding(
