@@ -585,6 +585,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_dspark_hidden_size=(
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
+            pp_proxy_extra_specs=self.model_runner.get_pp_proxy_extra_specs(),
             input_embeds_dtype=input_embeds_dtype,
         )
         self.buffers.share_buffers()

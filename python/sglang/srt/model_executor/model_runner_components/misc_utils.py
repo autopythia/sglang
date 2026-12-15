@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Tuple, runtime_checkable
 
 from sglang.srt.arg_groups.choices import (
     CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS,
@@ -20,6 +20,8 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
@@ -114,6 +116,22 @@ def resolve_pp_proxy_dspark_hidden_size(
     if isinstance(model, _SupportsDSparkPPProxy):
         return model.get_pp_proxy_dspark_hidden_size()
     return 0
+
+@runtime_checkable
+class _SupportsPPProxyExtraSpecs(Protocol):
+    def get_pp_proxy_extra_specs(
+        self,
+    ) -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]: ...
+
+
+def resolve_pp_proxy_extra_specs(
+    *, model: Any, pp_size: int, pp_rank: int
+) -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
+    if pp_size <= 1 or pp_rank == 0:
+        return {}
+    if isinstance(model, _SupportsPPProxyExtraSpecs):
+        return model.get_pp_proxy_extra_specs()
+    return {}
 
 
 @runtime_checkable

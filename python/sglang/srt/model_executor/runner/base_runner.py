@@ -19,7 +19,7 @@ import inspect
 import logging
 from abc import ABC, abstractmethod
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import torch
 
@@ -93,6 +93,9 @@ def _allocate_decode_buffers(
     hc_hidden_size: Optional[int] = None,
     pp_proxy_topk_size: Optional[int] = None,
     pp_proxy_residual_num_blocks: Optional[int] = None,
+    pp_proxy_extra_specs: Optional[
+        Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
+    ] = None,
     allocate_logits_buffer: bool = True,
 ) -> SimpleNamespace:
     """Allocate the FB-shared decode buffers."""
@@ -159,6 +162,11 @@ def _allocate_decode_buffers(
                 pp_proxy_tensors["topk_indices"] = torch.zeros(
                     (max_num_token, pp_proxy_topk_size), dtype=torch.int32
                 )
+            if pp_proxy_extra_specs:
+                for name, (shape, spec_dtype) in pp_proxy_extra_specs.items():
+                    pp_proxy_tensors[name] = torch.zeros(
+                        (max_num_token, *shape), dtype=spec_dtype
+                    )
         else:
             pp_proxy_tensors = None
 
@@ -528,6 +536,7 @@ class BaseRunner(ABC):
             hc_hidden_size=getattr(mr.model_config, "hc_hidden_size", None),
             pp_proxy_topk_size=mr.get_pp_proxy_topk_size(),
             pp_proxy_residual_num_blocks=mr.get_pp_proxy_residual_num_blocks(),
+            pp_proxy_extra_specs=mr.get_pp_proxy_extra_specs(),
             allocate_logits_buffer=allocate_logits_buffer,
         )
 

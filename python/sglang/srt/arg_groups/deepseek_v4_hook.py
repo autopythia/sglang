@@ -106,9 +106,10 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             )
     # CUDA host tables open one mapping through /proc within a TP group.
     # NPU pools instead derive node-local members from the distributed TP ranks.
+    # Under PP, each stage's TP group stays on one node when nnodes == pp_size.
     if (
         config.replication == EngramReplication.PER_NODE
-        and cfg.nnodes > 1
+        and (cfg.nnodes % cfg.pp_size != 0 or cfg.nnodes // cfg.pp_size > 1)
         and not is_npu()
     ):
         raise ValueError(
@@ -403,7 +404,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             cfg.dsv4_attn_backend == "trtllm" and cfg.enable_encoder_swa_bounded_replay,
         ),
         ("two-batch overlap", cfg.enable_two_batch_overlap),
-        ("pipeline parallelism", cfg.pp_size > 1),
     )
     for feature, enabled in unsupported:
         if enabled:
@@ -454,6 +454,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             cfg.cuda_graph_config.prefill.backend
             not in (Backend.DISABLED, Backend.BREAKABLE),
         ),
+        ("pipeline parallelism", cfg.pp_size > 1),
         (
             "DP attention other than attention TP 1 with supported MoE backends",
             attn_dp_enabled_of(cfg)

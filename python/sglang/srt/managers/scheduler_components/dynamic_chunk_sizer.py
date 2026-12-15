@@ -216,6 +216,7 @@ class DynamicChunkSizer:
                     pp_proxy_residual_num_blocks=(
                         model_runner.get_pp_proxy_residual_num_blocks()
                     ),
+                    pp_proxy_extra_specs=model_runner.get_pp_proxy_extra_specs(),
                 )
 
             pp_proxy = PPProxyTensors(proxy_tensors)

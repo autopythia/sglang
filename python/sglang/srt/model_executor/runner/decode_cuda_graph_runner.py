@@ -568,6 +568,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_dspark_hidden_size=(
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
+            pp_proxy_extra_specs=self.model_runner.get_pp_proxy_extra_specs(),
             aux_hidden_states_width=self.model_runner.get_aux_hidden_states_width(),
         )
         # Real rows in each DP rank's slot of the gathered MoE input, so routing

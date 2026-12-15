@@ -4001,6 +4001,43 @@ DeepseekV4DecoderLayer = (
 )
 
 
+def _dsv41_kv_source_layers_for_pp(
+    config: DeepSeekV4Config, pp_size: int
+) -> Optional[List[int]]:
+    """Build per-layer KV-source indices for balanced zero-cross-stage PP splits.
+
+    Returns None when an explicit ``SGLANG_PP_LAYER_PARTITION`` is configured or
+    when grouping unbroken KV-sharing spans would badly unbalance stage sizes
+    (e.g., PP=3 on 40 layers where layers 20..39 share layer 20's KV cache).
+    """
+    kv_sources = getattr(config, "kv_source_layer_ids", None)
+    if pp_size <= 1 or not kv_sources:
+        return None
+    from sglang.srt.distributed.utils import (
+        _balanced_stage_sizes,
+        _kv_sharing_spans,
+        get_pp_layer_partition,
+    )
+
+    if get_pp_layer_partition(pp_size) is not None:
+        return None
+    ratios = config.compress_ratios
+    per_layer: List[int] = []
+    for idx in range(config.num_hidden_layers):
+        ratio = ratios[idx]
+        if ratio in (1, 2):
+            srcs = [l for l in kv_sources if l <= idx and ratios[l] == ratio]
+            per_layer.append(max(srcs) if srcs else idx)
+        else:
+            per_layer.append(idx)
+    spans = _kv_sharing_spans(per_layer)
+    if pp_size > len(spans):
+        return None
+    sizes = _balanced_stage_sizes([end - start for start, end in spans], pp_size)
+    even_max = (config.num_hidden_layers + pp_size - 1) // pp_size
+    return per_layer if max(sizes) <= even_max + 2 else None
+
+
 class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
@@ -4089,6 +4126,9 @@ class DeepseekV4Model(nn.Module):
             stage_facts=functools.partial(hc_boundary.stages, config)
             if _is_cuda
             else None,
+            kv_source_layers=_dsv41_kv_source_layers_for_pp(
+                config, self.pp_group.world_size
+            ),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -4107,7 +4147,11 @@ class DeepseekV4Model(nn.Module):
                 self.hc_head_scale,
             ) = make_hc_head_params(hc_mult, config.hidden_size)
         self.engram_hasher = None
-        if self.engram_layout is not None:
+        has_stage_engram = any(
+            getattr(self.layers[i], "engram", None) is not None
+            for i in range(self.start_layer, self.end_layer)
+        )
+        if self.engram_layout is not None and has_stage_engram:
             self.engram_hasher = EngramHasher.from_config(
                 config,
                 self.engram_layout,
@@ -4117,7 +4161,7 @@ class DeepseekV4Model(nn.Module):
         self.engram_kv_stream = (
             device_module.Stream()
             if _is_cuda
-            and self.engram_layout is not None
+            and has_stage_engram
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
@@ -4145,7 +4189,7 @@ class DeepseekV4Model(nn.Module):
             self.late_layer_start = (
                 last_source if self.tail_writes_source_kv else last_source + 1
             )
-            if self.tail_writes_source_kv:
+            if self.tail_writes_source_kv and self.start_layer <= last_source < self.end_layer:
                 assert self.layers[last_source].engram is None, (
                     "the last kv_source layer must not carry an Engram"
                 )
@@ -4297,8 +4341,8 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        initial_pre: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
-        assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
@@ -4376,7 +4420,7 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        state = mhc.HcState(hidden_states)
+        state = mhc.HcState(hidden_states, pre=initial_pre)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
             residual_batch.start(forward_batch)
@@ -4769,6 +4813,7 @@ class DeepseekV4Model(nn.Module):
         input_embeds: Optional[torch.Tensor],
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        initial_pre = None
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
@@ -4785,6 +4830,8 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = hidden_states.view(
                     hidden_states.shape[0], self.hc_mult, self.hidden_size
                 )
+            if self.hc_pre_from_prev_sublayer:
+                initial_pre = pp_proxy_tensors["hc_pre"]
 
         if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
             input_ids_global = torch.empty(
@@ -4855,6 +4902,7 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                initial_pre=initial_pre,
             )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -4930,7 +4978,11 @@ class DeepseekV4Model(nn.Module):
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.
-            return PPProxyTensors({"hidden_states": hidden_states.flatten(1)})
+            proxy = {"hidden_states": hidden_states.flatten(1)}
+            if self.hc_pre_from_prev_sublayer:
+                assert last_pre is not None
+                proxy["hc_pre"] = last_pre.contiguous()
+            return PPProxyTensors(proxy)
 
         pre_hc_head = hidden_states.flatten(1)
 
@@ -5042,26 +5094,26 @@ class DeepseekV4ForCausalLM(
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
-        if (
+        self.has_vision = (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
+        )
+        if (
+            self.has_vision
         ):
-            if (
-                get_parallel().pp_group.world_size != 1
-                or not _v41_vision_a2a_supported()
-            ):
+            if not _v41_vision_a2a_supported():
                 raise ValueError(
-                    "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                    "V4.1 vision MoE A2A requires CUDA MegaMoE"
                 )
 
-            args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
-            self.image_start = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_end = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+            if get_parallel().pp_group.is_first_rank:
+                args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
+                self.image_start = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_end = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5105,6 +5157,16 @@ class DeepseekV4ForCausalLM(
         # mid-serving (RL refit sends many partial batches); the prewarm and
         # its barrier must only run on the first (startup) load.
         self._mhc_prewarmed_at_load = False
+
+    def get_pp_proxy_extra_specs(
+        self,
+    ) -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
+        specs: Dict[str, Tuple[Tuple[int, ...], torch.dtype]] = {}
+        if self.pp_group.world_size <= 1 or self.pp_group.is_first_rank:
+            return specs
+        if self.model.hc_pre_from_prev_sublayer:
+            specs["hc_pre"] = ((self.model.hc_mult,), torch.float32)
+        return specs
 
     @torch.inference_mode()
     def wants_prefill_autotune(self) -> bool:
@@ -5306,7 +5368,7 @@ class DeepseekV4ForCausalLM(
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        if getattr(self, "has_vision", getattr(self, "vision", None) is not None) and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5795,7 +5857,7 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
+                    elif not self.has_vision and name.endswith(
                         ".gate.e_score_correction_bias_vl"
                     ):
                         skip_group = "gate.bias_vl"

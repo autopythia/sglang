@@ -79,6 +79,9 @@ def allocate_pp_proxy_tensors(
     pp_proxy_topk_size: Optional[int] = None,
     pp_proxy_residual_num_blocks: Optional[int] = None,
     pp_proxy_dspark_hidden_size: int = 0,
+    pp_proxy_extra_specs: Optional[
+        Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
+    ] = None,
 ) -> Dict[str, torch.Tensor]:
     """Allocate the stable buffers consumed by an incoming PP proxy."""
     is_mhc = hc_hidden_size is not None
@@ -105,6 +108,11 @@ def allocate_pp_proxy_tensors(
         pp_proxy_tensors["dspark_hidden_states"] = torch.zeros(
             (max_num_tokens, pp_proxy_dspark_hidden_size), dtype=dtype
         )
+    if pp_proxy_extra_specs:
+        for name, (shape, spec_dtype) in pp_proxy_extra_specs.items():
+            pp_proxy_tensors[name] = torch.zeros(
+                (max_num_tokens, *shape), dtype=spec_dtype
+            )
     return pp_proxy_tensors
 
 
@@ -157,6 +165,9 @@ class DecodeInputBuffers(ForwardInputBuffers):
         pp_proxy_topk_size: Optional[int] = None,
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
+        pp_proxy_extra_specs: Optional[
+            Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
+        ] = None,
         aux_hidden_states_width: int = 0,
     ) -> DecodeInputBuffers:
         with torch.device(device):
@@ -201,6 +212,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
                     pp_proxy_topk_size=pp_proxy_topk_size,
                     pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
                     pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+                    pp_proxy_extra_specs=pp_proxy_extra_specs,
                 )
                 if pp_size > 1
                 else None
@@ -310,6 +322,9 @@ class PrefillInputBuffers(ForwardInputBuffers):
         pp_proxy_topk_size: Optional[int] = None,
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
+        pp_proxy_extra_specs: Optional[
+            Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
+        ] = None,
         input_embeds_dtype: Optional[torch.dtype] = None,
     ) -> PrefillInputBuffers:
         with torch.device(device):
@@ -363,6 +378,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
                     pp_proxy_topk_size=pp_proxy_topk_size,
                     pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
                     pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+                    pp_proxy_extra_specs=pp_proxy_extra_specs,
                 )
                 if pp_size > 1 and not is_first_pp_rank
                 else None
