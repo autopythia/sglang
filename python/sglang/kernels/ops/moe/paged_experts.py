@@ -32,6 +32,7 @@ def _jit_module() -> Module:
                 "paged_experts_host_device_pointer",
                 "paged_experts_host_device_pointer",
             ),
+            ("paged_experts_uva_embed", "paged_experts_uva_embed"),
         ],
     )
 
@@ -222,3 +223,15 @@ def paged_experts_await_rows(
 def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
     """The address under which the GPU reads the pinned host tensor ``pinned``."""
     return int(_jit_module().paged_experts_host_device_pointer(pinned))
+
+
+def paged_experts_uva_embed(
+    host_uva_ptr: int,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    vocab_size: int,
+) -> None:
+    """Zero-copy UVA embedding lookup from a pinned host table into a GPU buffer."""
+    _jit_module().paged_experts_uva_embed(
+        int(host_uva_ptr), ids, out, int(vocab_size)
+    )

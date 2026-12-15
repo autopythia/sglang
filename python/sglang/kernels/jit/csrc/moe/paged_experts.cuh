@@ -780,4 +780,70 @@ int64_t paged_experts_host_device_pointer(tvm::ffi::TensorView pinned) {
   return reinterpret_cast<int64_t>(ptr);
 }
 
+template <typename IndexT>
+__global__ void paged_experts_uva_embed_kernel(
+    const float4* __restrict__ host_table,
+    const IndexT* __restrict__ ids,
+    float4* __restrict__ out,
+    int64_t num_tokens,
+    int64_t vocab_size,
+    int64_t row_f4) {
+  const int64_t total = num_tokens * row_f4;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+    const int64_t t = idx / row_f4;
+    const int64_t col = idx % row_f4;
+    const int64_t tok = static_cast<int64_t>(ids[t]);
+    out[idx] = (tok >= 0 && tok < vocab_size) ? host_table[tok * row_f4 + col] : make_float4(0.f, 0.f, 0.f, 0.f);
+  }
+}
+
+void paged_experts_uva_embed(
+    int64_t host_uva_ptr,
+    tvm::ffi::TensorView ids,
+    tvm::ffi::TensorView out,
+    int64_t vocab_size) {
+  using namespace sglang::host;
+  using sglang::kDLGPU;
+
+  SymbolicSize T = {"num_tokens"}, H = {"hidden_size"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+  TensorMatcher({T}).with_device<kDLGPU>(device_).verify(ids);
+  TensorMatcher({T, H}).with_device<kDLGPU>(device_).verify(out);
+  const int64_t num_tokens = T.unwrap();
+  if (num_tokens == 0) return;
+  const int64_t elem_bytes = (out.dtype().bits * out.dtype().lanes) / 8;
+  const int64_t row_bytes = H.unwrap() * elem_bytes;
+  RuntimeCheck(row_bytes % 16 == 0, "paged_experts_uva_embed: row bytes must be a multiple of 16, got ", row_bytes);
+  const int64_t row_f4 = row_bytes / 16;
+  const int64_t total = num_tokens * row_f4;
+  const int threads = 256;
+  const int64_t need_blocks = (total + threads - 1) / threads;
+  const int blocks = static_cast<int>(need_blocks < 512 ? need_blocks : 512);
+  const auto* host_ptr = reinterpret_cast<const float4*>(host_uva_ptr);
+  auto* out_ptr = static_cast<float4*>(out.data_ptr());
+  if (ids.dtype().code == kDLInt && ids.dtype().bits == 64) {
+    LaunchKernel(blocks, threads, device_.unwrap())(
+        paged_experts_uva_embed_kernel<int64_t>,
+        host_ptr,
+        static_cast<const int64_t*>(ids.data_ptr()),
+        out_ptr,
+        num_tokens,
+        vocab_size,
+        row_f4);
+  } else if (ids.dtype().code == kDLInt && ids.dtype().bits == 32) {
+    LaunchKernel(blocks, threads, device_.unwrap())(
+        paged_experts_uva_embed_kernel<int32_t>,
+        host_ptr,
+        static_cast<const int32_t*>(ids.data_ptr()),
+        out_ptr,
+        num_tokens,
+        vocab_size,
+        row_f4);
+  } else {
+    RuntimeCheck(false, "paged_experts_uva_embed: ids must be int32 or int64");
+  }
+}
+
 }  // namespace
