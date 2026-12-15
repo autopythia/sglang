@@ -4881,7 +4881,7 @@ class DeepseekV4Model(nn.Module):
                 and core is not None
                 and core.c1_out_loc is not None
             ):
-                pool = forward_batch.token_to_kv_pool
+                pool = attn_backend.token_to_kv_pool
                 src_layer = self._pp_cross_kv_recv_layer
                 local_slot = pool.sources_by_ratio[1].index(src_layer)
                 kv_pool = pool.kv_pools[1]
@@ -5056,7 +5056,7 @@ class DeepseekV4Model(nn.Module):
                 proxy["hc_pre"] = last_pre.contiguous()
             if self._pp_cross_kv_send_layer is not None:
                 num_tokens = hidden_states.shape[0]
-                pool = forward_batch.token_to_kv_pool
+                pool = attn_backend.token_to_kv_pool
                 src_layer = self._pp_cross_kv_send_layer
                 local_slot = pool.sources_by_ratio[1].index(src_layer)
                 kv_pool = pool.kv_pools[1]
