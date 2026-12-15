@@ -7,7 +7,11 @@ from sglang.srt.configs.draft_parallel import (
     DraftParallelSpec,
     DraftTPExecution,
 )
-from sglang.srt.runtime_context import draft_attn_parallel_group, get_parallel
+from sglang.srt.runtime_context import (
+    draft_attn_parallel_group,
+    get_flags,
+    get_parallel,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -46,6 +50,25 @@ def model_draft_parallel_spec(
         model_cls, _ = get_model_architecture(model_config)
         declaration = getattr(model_cls, "draft_parallel_spec", None)
         if declaration is not None:
+            if (
+                spec_algorithm.is_dspark()
+                and dspark_is_moe
+                and declaration.tp_execution is DraftTPExecution.TARGET_LAYOUT
+            ):
+                parallel = get_parallel()
+                ep_size = getattr(parallel, "ep_size", 1)
+                n_draft_experts = getattr(
+                    model_config.hf_text_config, "dspark_n_routed_experts", None
+                )
+                if (
+                    get_flags().dp.enabled
+                    and ep_size > 1
+                    and n_draft_experts
+                    and n_draft_experts % ep_size != 0
+                ):
+                    return DraftParallelSpec(
+                        tp_execution=DraftTPExecution.SINGLE_GROUP
+                    )
             return declaration
     return legacy_draft_parallel_spec(spec_algorithm, dspark_is_moe=dspark_is_moe)
 
