@@ -17,6 +17,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_mm,
     get_model,
+    get_parallel,
     get_schedule,
 )
 
@@ -134,6 +135,13 @@ def _bytes_per_slot(method) -> int:
     from sglang.srt.layers.moe.paged_experts.method import _row_bytes
 
     return sum(_row_bytes(h) for h in method.store.host.values())
+
+
+def _parallel_or_none():
+    try:
+        return get_parallel()
+    except RuntimeError:
+        return None
 
 
 class ExpertSlotSizing:
@@ -277,9 +285,17 @@ class ExpertSlotSizing:
         offset = 0
         for layer, m, k in zip(self.layers, methods, ks):
             offset = m.materialize(layer, k, slab, offset)
-        _cap_decode_capture_batch_sizes(
-            min(k // _router_top_k(layer) for layer, k in zip(self.layers, ks))
-        )
+        max_bs = min(k // _router_top_k(layer) for layer, k in zip(self.layers, ks))
+        parallel = _parallel_or_none()
+        if parallel is not None and parallel.pp_size > 1:
+            t = torch.tensor(max_bs, dtype=torch.int64)
+            torch.distributed.all_reduce(
+                t,
+                op=torch.distributed.ReduceOp.MIN,
+                group=parallel.world_group.cpu_group,
+            )
+            max_bs = int(t.item())
+        _cap_decode_capture_batch_sizes(max_bs)
         self._log(ks, num_experts, row, kv_tokens, short)
         return ks
 
@@ -321,12 +337,25 @@ class ExpertSlotSizing:
             else f", {kv_tokens // floor.minimum} request(s) of {floor.minimum} at once"
         )
         mamba = f"; {self.mamba_text}" if self.mamba_slots else ""
+        parallel = _parallel_or_none()
+        pp_tag = (
+            f"[PP rank {parallel.pp_rank}/{parallel.pp_size}] "
+            if parallel is not None and parallel.pp_size > 1
+            else ""
+        )
+        full_tag = (
+            " (all resident; host store released)"
+            if all(k == e for k, e in zip(ks, num_experts))
+            else ""
+        )
         logger.info(
-            "Paged experts: K=%s of %d experts per MoE layer resident (%.2f GiB); KV cache "
+            "%sPaged experts: K=%s of %d experts per MoE layer resident (%.2f GiB)%s; KV cache "
             "%d tokens%s (aim %d: %s)%s. To pin: --paged-experts-num-resident %d",
+            pp_tag,
             k_text,
             max(num_experts),
             sum(k * r for k, r in zip(ks, row)) / _GIB,
+            full_tag,
             kv_tokens,
             at_once,
             floor.tokens,

@@ -68,6 +68,7 @@ _REPACK_SOURCES = (
     "sglang.srt.layers.quantization.marlin_utils_fp4",
     "sglang.srt.layers.quantization.marlin_utils_fp8",
     "sglang.srt.layers.quantization.mxfp4_marlin_moe",
+    "sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe",
     "sglang.kernels.ops.quantization.gptq_marlin_repack",
     "sglang.kernels.ops.quantization.awq_marlin_repack",
     "sglang.srt.hardware_backend.gpu.quantization.gptq_kernels",

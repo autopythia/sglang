@@ -376,6 +376,23 @@ class Fp8Mxfp4ExpertsFormat(ExpertFormat):
         return isinstance(base_method, Mxfp4MarlinMoEMethod)
 
 
+class Fp8Mxfp4FlashInferCutlassFormat(ExpertFormat):
+    """MXFP4 routed experts in an FP8 checkpoint (DeepSeek-V4/V4.1) served by
+    FlashInfer CUTLASS SM120 W4A8 (MXFP8 activations x MXFP4 weights)."""
+
+    label = "MXFP4 routed experts of an FP8 checkpoint (FlashInfer CUTLASS SM120)"
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+            Mxfp4FlashinferCutlassMoEMethod,
+        )
+
+        return isinstance(base_method, Mxfp4FlashinferCutlassMoEMethod) and getattr(
+            base_method, "_use_mxfp8_act_scaling", False
+        )
+
+
 class ModelOptNvfp4Format(ExpertFormat):
     label = "ModelOpt NVFP4"
     # Swizzled block scales serve FlashInfer's kernels, not Marlin's.
@@ -465,6 +482,7 @@ FORMATS = (
     AwqFormat,
     Mxfp4Format,
     Fp8Mxfp4ExpertsFormat,
+    Fp8Mxfp4FlashInferCutlassFormat,
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,

@@ -1828,5 +1828,120 @@ class _NoStep:
         pass
 
 
+class TestPPAndFlashInferMxfp4(CustomTestCase):
+    """PP > 1 support, full-residency (K == E) fast path, and SM120 FlashInfer MXFP4."""
+
+    def test_pp_allowed_when_tp_ep_dp_are_one(self):
+        method = _METHOD
+        layer = SimpleNamespace(top_k=6, num_local_experts=384, num_fused_shared_experts=0)
+        moe = SimpleNamespace(
+            enable_eplb=False,
+            enable_fused_moe_sum_all_reduce=False,
+            paged_experts_num_resident="auto",
+            paged_experts_enable_disk=False,
+            paged_experts_host_memory_gb=None,
+        )
+        features = SimpleNamespace(enable_memory_saver=False)
+        kernel = SimpleNamespace(enable_nvidia_megakernel=False)
+        lora = SimpleNamespace(enable_lora=False)
+        decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+
+        def _check(pp_size=3, tp_size=1, enable_disk=False, host_gb=None):
+            moe.paged_experts_enable_disk = enable_disk
+            moe.paged_experts_host_memory_gb = host_gb
+            with (
+                patch(
+                    method + "get_parallel",
+                    return_value=SimpleNamespace(
+                        tp_size=tp_size, ep_size=1, pp_size=pp_size, dp_size=1
+                    ),
+                ),
+                patch(
+                    method + "get_exec",
+                    return_value=SimpleNamespace(
+                        moe=moe, features=features, kernel=kernel, graph=graph
+                    ),
+                ),
+                patch(method + "get_lora", return_value=lora),
+                patch(
+                    method + "get_spec",
+                    return_value=SimpleNamespace(speculative_algorithm=None),
+                ),
+                patch(
+                    method + "get_model",
+                    return_value=SimpleNamespace(
+                        load_format="auto", model_path="test-model", revision=None
+                    ),
+                ),
+                patch(
+                    method + "process_model_config",
+                    return_value=SimpleNamespace(
+                        hf_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
+                    ),
+                ),
+                patch(
+                    method + "check_cuda_graph_backend",
+                    side_effect=lambda phase, backend: backend
+                    == ("full" if phase == "decode" else "disabled"),
+                ),
+                patch(method + "cuda_graph_fully_disabled", return_value=False),
+            ):
+                check_paged_experts_compat(layer=layer, expert_format=object())
+
+        # PP=3 with TP=EP=DP=1 passes
+        _check(pp_size=3, tp_size=1)
+        # TP>1 is still rejected
+        with self.assertRaisesRegex(RuntimeError, "--tp-size must be 1"):
+            _check(pp_size=3, tp_size=2)
+        # Disk tier / host_memory_gb rejected under PP>1
+        with self.assertRaisesRegex(RuntimeError, "not supported with --pp-size > 1"):
+            _check(pp_size=3, tp_size=1, enable_disk=True)
+        with self.assertRaisesRegex(RuntimeError, "not supported with --pp-size > 1"):
+            _check(pp_size=3, tp_size=1, host_gb=100.0)
+
+    def test_fully_resident_fast_path_releases_store_and_matches_unpaged(self):
+        method, layer, full = _paged_layer(num_resident=E, top_k=TOP_K)
+        self.assertTrue(method._fully_resident)
+        self.assertIsNone(method.store)
+        self.assertIsNone(method.device_executor)
+        self.assertIsNone(method.executor)
+        for num_tokens in (1, 4, 16):
+            d = _step(num_tokens)
+            out_paged = method.apply(layer=layer, dispatch_output=d).hidden_states
+            torch.testing.assert_close(out_paged, _reference(full, d))
+
+    def test_flashinfer_mxfp4_format_and_contract_propagate_topk_scaling(self):
+        from sglang.srt.layers.moe.paged_experts.formats import (
+            Fp8Mxfp4FlashInferCutlassFormat,
+        )
+        from sglang.srt.layers.moe.paged_experts.runners import (
+            FLASHINFER_MXFP4_CUTLASS,
+            MARLIN,
+            contract_for,
+        )
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+        fake_runner = SimpleNamespace(runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4)
+        contract = contract_for(fake_runner)
+        self.assertIs(contract, FLASHINFER_MXFP4_CUTLASS)
+        self.assertTrue(contract.repacks)
+        self.assertTrue(contract.combines)
+        self.assertTrue(contract.drops_outside)
+
+        base_with_fuse = SimpleNamespace(fuse_routed_scaling_factor_in_topk=True)
+        m_comb = PagedExpertsMoEMethod(
+            base_with_fuse, Fp8Mxfp4FlashInferCutlassFormat(), num_experts=8, num_resident=4
+        )
+        m_comb.contract = FLASHINFER_MXFP4_CUTLASS
+        self.assertTrue(m_comb.fuse_routed_scaling_factor_in_topk)
+
+        m_marlin = PagedExpertsMoEMethod(
+            base_with_fuse, Fp8Mxfp4FlashInferCutlassFormat(), num_experts=8, num_resident=4
+        )
+        m_marlin.contract = MARLIN
+        self.assertFalse(m_marlin.fuse_routed_scaling_factor_in_topk)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -74,6 +74,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         num_resident: int,
         graphs: bool = False,
         auto_size: bool = False,
+        keep_host_store: bool = False,
     ):
         torch.nn.Module.__init__(self)
         self.base_method = base_method
@@ -97,6 +98,20 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.graphs = graphs
         self.device_executor = None
         self.routed_scaling_factor = 1.0
+        self._fully_resident = False
+        self._keep_host_store = keep_host_store
+
+    @property
+    def fuse_routed_scaling_factor_in_topk(self) -> bool:
+        """Combining runners (e.g. FlashInfer CUTLASS MXFP4) do not rescale in
+        ``CombiningContract.finish()``, so propagate the base method's request to fuse
+        ``routed_scaling_factor`` in ``TopK``. Non-combining runners (Triton, Marlin)
+        keep ``False`` so ``contract.finish()`` applies ``routed_scaling_factor`` once."""
+        return bool(
+            self.contract is not None
+            and self.contract.combines
+            and getattr(self.base_method, "fuse_routed_scaling_factor_in_topk", False)
+        )
 
     def create_weights(
         self,
@@ -349,6 +364,20 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
 
     def _build(self, layer):
         """The executors and, with CUDA graphs, the device residency, for the final K."""
+        if (
+            self.num_resident == self.num_experts
+            and not self.tiered
+            and not self._keep_host_store
+        ):
+            # Every expert is permanently resident in slot e == expert e: bypass
+            # paging kernels and release the pinned host copy to save host RAM.
+            self._fully_resident = True
+            self.store = None
+            self.policy = None
+            self.device_executor = None
+            self.executor = None
+            return
+        self._fully_resident = False
         self.policy = LRUPolicy(self.num_resident)
         self.store.bind(layer, device_planned=self.graphs)
         residency = None
@@ -377,6 +406,20 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
 
     def apply(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        if self._fully_resident:
+            out = self.format.runner_method(self.base_method).apply(
+                layer=layer, dispatch_output=dispatch_output
+            )
+            if self.contract.combines:
+                return out
+            return StandardCombineInput(
+                hidden_states=self.contract.finish(
+                    merged=out.hidden_states,
+                    hidden_states=dispatch_output.hidden_states,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                )
+            )
 
         # Decided from shapes alone, so a captured graph always takes the same path.
         topk_output = dispatch_output.topk_output
@@ -497,6 +540,7 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         num_resident=num_resident,
         graphs=not cuda_graph_fully_disabled(),
         auto_size=requested is None,
+        keep_host_store=bool(get_spec().speculative_algorithm),
     )
 
 
@@ -538,9 +582,17 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     problems = []
     num_resident = _requested_num_resident()
     parallel = get_parallel()
-    for name in ("tp_size", "ep_size", "pp_size", "dp_size"):
+    for name in ("tp_size", "ep_size", "dp_size"):
         if getattr(parallel, name) > 1:
-            problems.append(f"--{name.replace('_', '-')} must be 1 (single GPU only)")
+            problems.append(f"--{name.replace('_', '-')} must be 1")
+    if parallel.pp_size > 1 and (
+        get_exec().moe.paged_experts_enable_disk
+        or get_exec().moe.paged_experts_host_memory_gb is not None
+    ):
+        problems.append(
+            "--paged-experts-enable-disk and --paged-experts-host-memory-gb are not "
+            "supported with --pp-size > 1"
+        )
     if get_exec().moe.enable_eplb:
         problems.append("--enable-eplb is not supported")
     spec = get_spec()

@@ -234,6 +234,31 @@ class FlashInferCutlassContract(CombiningContract):
         )
 
 
+class FlashInferMxfp4CutlassContract(CombiningContract):
+    """FlashInfer CUTLASS SM120 MXFP4 MoE (W4A8: MXFP8 activations x MXFP4 weights).
+
+    Post-load interleaves each expert's E8M0 block scales independently via
+    ``block_scale_interleave`` (``repacks = True``). ``cutlass_fused_moe`` drops ids
+    outside ``[0, K)``, so multi-wave prefill computes only each wave's entries and
+    sums waves in FP32. Per-expert ``_mxfp4_weight_global_scale_tensor`` and
+    ``_swiglu_limit_tensor`` are rebuilt when ``materialize`` recreates the runner.
+    """
+
+    repacks = True
+
+    def check_layer(self, layer, expert_format) -> None:
+        from sglang.srt.layers.moe.paged_experts.formats import (
+            Fp8Mxfp4FlashInferCutlassFormat,
+        )
+
+        if not isinstance(expert_format, Fp8Mxfp4FlashInferCutlassFormat):
+            raise RuntimeError(
+                "Paged experts: the flashinfer_mxfp4 MoE runner is supported for "
+                "SM120 FlashInfer CUTLASS MXFP4 experts only, the layer has "
+                f"{type(expert_format).__name__}"
+            )
+
+
 def _padded_hidden(hidden: int) -> int:
     """The widest hidden dimension a runner may pad its outputs to (MXFP4 Marlin: 256)."""
     return -(-hidden // 256) * 256
@@ -426,6 +451,7 @@ class MarlinContract(RunnerContract):
 TRITON = TritonContract()
 MARLIN = MarlinContract()
 FLASHINFER_CUTLASS = FlashInferCutlassContract()
+FLASHINFER_MXFP4_CUTLASS = FlashInferMxfp4CutlassContract()
 
 # Contracts of backends whose runner lives elsewhere (e.g. a hardware backend's own module):
 # registered when that module is imported, so the shared code carries none of their imports.
@@ -495,11 +521,14 @@ def contract_for(runner) -> RunnerContract:
         return MARLIN
     if backend is not None and backend.is_flashinfer_cutlass():
         return FLASHINFER_CUTLASS
+    if backend is not None and backend.is_flashinfer_mxfp4():
+        return FLASHINFER_MXFP4_CUTLASS
     contract = _REGISTERED.get(getattr(backend, "value", None))
     if contract is not None:
         return contract
     raise RuntimeError(
-        "Paged experts: requires the triton, Marlin or flashinfer_cutlass MoE runner, the "
-        f"layer's method uses {getattr(backend, 'value', None)}; select one with "
+        "Paged experts: requires the triton, Marlin, flashinfer_cutlass or "
+        "flashinfer_mxfp4 MoE runner, the layer's method uses "
+        f"{getattr(backend, 'value', None)}; select one with "
         "--moe-runner-backend if its quantization method supports it"
     )
