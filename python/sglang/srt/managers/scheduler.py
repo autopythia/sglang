@@ -6406,9 +6406,12 @@ class Scheduler(
                     new_seq_lens = batch_result.new_seq_lens
                     # Extend rounds return batch.seq_lens itself; copying it back
                     # would block the scheduler until the whole forward has run.
+                    # Under PP+spec relay, _pp_prep_batch_result updates
+                    # seq_lens_cpu once the output ring completes, so avoid a
+                    # synchronous D2H stall inside last-rank launch here.
                     if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
                         batch.seq_lens = new_seq_lens
-                        if batch.seq_lens_cpu is not None:
+                        if batch.seq_lens_cpu is not None and not self._pp_spec_relay:
                             batch.seq_lens_cpu = new_seq_lens.to("cpu")
                             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                     batch.input_ids = None  # rebuilt next iter from draft_token

@@ -1,4 +1,6 @@
 import logging
+import os
+from collections import deque
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
@@ -234,6 +236,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             pp.world_size > 1 and envs.SGLANG_ENABLE_PP_SPEC.get()
         )
         self._pp_stashed_drafts: dict[str, _StashedDSparkProposal] = {}
+        self._pp_dspark_timing = os.environ.get(
+            "SGLANG_PP_DSPARK_TIMING", "0"
+        ).strip().lower() in ("1", "true", "yes")
+        self._pp_timing_pending: deque = deque()
+        self._pp_timing_acc: dict[str, float] = {}
+        self._pp_timing_n: int = 0
         if not self._hosts_draft:
             self._publish_draft_weight_update_restriction()
             return
@@ -1639,7 +1647,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     ) -> torch.Tensor:
         pos0_logits = target_logits[0 :: self.verify_num_draft_tokens].contiguous()
         pos0_out = LogitsProcessorOutput(next_token_logits=pos0_logits)
-        return self.model_runner.sampler(
+        bonus = self.model_runner.sampler(
             pos0_out,
             sampling_info,
             return_logprob=False,
@@ -1647,6 +1655,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_ids_logprobs=[None] * bs,
             positions=positions_col0.contiguous(),
         ).to(torch.int64)
+        self._tp_sync.sync(SpecTpSyncSite.DSPARK_TARGET, bonus)
+        return bonus
 
     def _pp_tail_draft(
         self,
@@ -1764,6 +1774,39 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
             return self._decode_idle_result(on_publish=on_publish)
 
+        _t_ev = None
+        if self._pp_dspark_timing:
+            # Drain completed GPU events from earlier steps without stalling.
+            while self._pp_timing_pending and self._pp_timing_pending[0][-1].query():
+                ev_bs, e0, e1, e2, e3, e4 = self._pp_timing_pending.popleft()
+                for k, a, b in (
+                    ("verify", e0, e1),
+                    ("accept", e1, e2),
+                    ("commit", e2, e3),
+                    ("draft", e3, e4),
+                    ("total", e0, e4),
+                ):
+                    self._pp_timing_acc[k] = self._pp_timing_acc.get(k, 0.0) + a.elapsed_time(b)
+                self._pp_timing_acc["bs"] = self._pp_timing_acc.get("bs", 0.0) + ev_bs
+                self._pp_timing_n += 1
+                if self._pp_timing_n >= 40:
+                    n = self._pp_timing_n
+                    logger.info(
+                        "PP_DSPARK_TIMING(ms/step GPU, n=%d, avg_bs=%.2f): "
+                        "total=%.2f verify=%.2f accept=%.2f commit=%.2f draft=%.2f",
+                        n,
+                        self._pp_timing_acc["bs"] / n,
+                        self._pp_timing_acc["total"] / n,
+                        self._pp_timing_acc["verify"] / n,
+                        self._pp_timing_acc["accept"] / n,
+                        self._pp_timing_acc["commit"] / n,
+                        self._pp_timing_acc["draft"] / n,
+                    )
+                    self._pp_timing_acc.clear()
+                    self._pp_timing_n = 0
+            _t_ev = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+            _t_ev[0].record()
+
         relay = batch.spec_info
         if not isinstance(relay, PPSpecRelayInput):
             raise RuntimeError(
@@ -1838,6 +1881,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 verify_window=verify_window,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
+        if _t_ev is not None:
+            _t_ev[1].record()
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
         target_logits, info = verify.adjust(
@@ -1944,6 +1989,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             seq_lens_post_verify=accept.new_seq_lens,
             accept_lens=accept.accept_lens,
         )
+        if _t_ev is not None:
+            _t_ev[2].record()
         with self._draft_context():
             self._verify_executor.commit_hidden(
                 batch=batch,
@@ -1956,6 +2003,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 run_compact=False,
             )
         logits_output.hidden_states = None
+        if _t_ev is not None:
+            _t_ev[3].record()
 
         next_verify_chain = self._pp_tail_draft(
             batch=batch,
@@ -1964,6 +2013,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             bs=bs,
             device=device,
         )
+        if _t_ev is not None:
+            _t_ev[4].record()
+            self._pp_timing_pending.append((bs, *_t_ev))
         next_draft_input = make_next_draft_input(
             bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
