@@ -8,10 +8,65 @@ host-planned steps load that state into the policy and store it back.
 from __future__ import annotations
 
 from collections import OrderedDict
+import atexit
+import logging
+import os
+import time
 from typing import AbstractSet, List, Tuple
 
 import msgspec
 import torch
+
+logger = logging.getLogger(__name__)
+
+_STATS_RESIDENCIES: List["DeviceResidency"] = []
+_STATS_LOG = {"next": 0.0}
+_STATS_ATEXIT_REGISTERED = False
+
+
+def stats_enabled() -> bool:
+    return os.environ.get("SGLANG_PAGED_EXPERTS_STATS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def log_device_stats(*, force: bool = False, interval_s: float = 10.0) -> None:
+    """Log cumulative GPU-side paged-expert miss counts across this rank's layers."""
+    if not _STATS_RESIDENCIES:
+        return
+    now = time.monotonic()
+    if not force and now < _STATS_LOG["next"]:
+        return
+    _STATS_LOG["next"] = now + interval_s
+    try:
+        misses = sum(int(r.stat_misses.item()) for r in _STATS_RESIDENCIES)
+        steps = int(_STATS_RESIDENCIES[0].stat_steps.item())
+        routed = sum(int(r.stat_routed.item()) for r in _STATS_RESIDENCIES)
+    except Exception:
+        return
+    if steps == 0:
+        return
+    n_layers = len(_STATS_RESIDENCIES)
+    avg_per_layer = misses / (steps * n_layers)
+    hit_rate = (1.0 - misses / max(routed, 1)) * 100.0
+    from sglang.srt.layers.moe.paged_experts import precopy
+
+    pc = precopy.counts()
+    pc_str = f" precopy={pc}" if pc else ""
+    logger.info(
+        "Paged experts stats (gpu=%s, layers=%d): decode_steps=%d total_misses=%d "
+        "avg_misses/layer/step=%.3f routed=%d hit_rate=%.2f%%%s",
+        _STATS_RESIDENCIES[0].step.device,
+        n_layers,
+        steps,
+        misses,
+        avg_per_layer,
+        routed,
+        hit_rate,
+        pc_str,
+    )
 
 
 class Wave(msgspec.Struct, frozen=True):
@@ -83,6 +138,19 @@ class DeviceResidency:
         self._step = 0  # the step the last ``load_into`` read
         # An event after a pre-copy into this layer (``precopy``), which its next step waits for.
         self.precopy_join = None
+        self.stat_misses = None
+        self.stat_steps = None
+        self.stat_routed = None
+        if stats_enabled():
+            i64 = dict(dtype=torch.int64, device=device)
+            self.stat_misses = torch.zeros(1, **i64)
+            self.stat_steps = torch.zeros(1, **i64)
+            self.stat_routed = torch.zeros(1, **i64)
+            _STATS_RESIDENCIES.append(self)
+            global _STATS_ATEXIT_REGISTERED
+            if not _STATS_ATEXIT_REGISTERED:
+                _STATS_ATEXIT_REGISTERED = True
+                atexit.register(log_device_stats, force=True)
 
     def load_into(self, policy: LRUPolicy, counts: torch.Tensor) -> List[int]:
         """Make ``policy`` hold this state: the same residents, least recently used first. The

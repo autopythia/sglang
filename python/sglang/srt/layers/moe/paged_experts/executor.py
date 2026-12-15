@@ -18,6 +18,7 @@ from sglang.srt.layers.moe.paged_experts.precopy import join, maybe_log
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
     LRUPolicy,
+    log_device_stats,
     plan_waves,
 )
 from sglang.srt.layers.moe.paged_experts.runners import RunnerContract, run_on_slots
@@ -53,6 +54,8 @@ class EagerExecutor:
         if r is not None:
             join(r)  # a pre-copy into this layer finishes before it reads the residency
             maybe_log()  # pre-copy counters, also from breakable-graph breaks (prefill)
+            if not torch.cuda.is_current_stream_capturing():
+                log_device_stats()
         if r is not None and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "Paged experts: a captured decode batch routes more entries than the K "
@@ -182,6 +185,10 @@ class DeviceExecutor:
             run_ids.view(-1),
             run_w.view(-1),
         )
+        if r.stat_misses is not None:
+            r.stat_misses.add_(r.count)
+            r.stat_steps.add_(1)
+            r.stat_routed.add_(topk_ids.numel())
         self.store.gather(src=r.src, dst=r.dst, count=r.count)
         if not torch.cuda.is_current_stream_capturing():
             # Not a graph replay: page in what the gather left on disk before the GEMM.

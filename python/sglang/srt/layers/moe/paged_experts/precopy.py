@@ -19,10 +19,12 @@ segments could split the fork from its join.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import List, Optional
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.utils.device import (
     create_device_stream,
@@ -37,6 +39,24 @@ logger = logging.getLogger(__name__)
 # blocks (about half the SMs) overlaps a Marlin layer's compute at -1.6 % of its bandwidth; 256
 # blocks slow the layer 1.7-2x.
 MARGIN, MAX_COPIES, MAX_BLOCKS = 0.0, 3, 32
+
+
+def _dsv4_precopy_enabled() -> bool:
+    return os.environ.get("SGLANG_PAGED_EXPERTS_DSV4_PRECOPY", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    return int(raw) if raw is not None and raw.strip() else default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    return float(raw) if raw is not None and raw.strip() else default
 
 
 def copy_blocks(core_count: int) -> int:
@@ -63,6 +83,8 @@ class Precopy:
         margin: float = MARGIN,
         max_copies: int = MAX_COPIES,
         blocks: Optional[int] = None,
+        scoring_func: str = "softmax",
+        correction_bias: Optional[torch.Tensor] = None,
     ):
         executor = method.device_executor
         r = executor.residency
@@ -75,6 +97,12 @@ class Precopy:
         self.weight = weight  # the target's router [E, H]
         self.top_k = top_k
         self.stream = stream
+        self.scoring_func = scoring_func
+        self.correction_bias = (
+            correction_bias.to(device=device, dtype=torch.float32)
+            if correction_bias is not None
+            else None
+        )
         if blocks is None:
             blocks = copy_blocks(get_device_core_count(device.index or 0))
         self.margin, self.blocks = margin, blocks
@@ -85,7 +113,14 @@ class Precopy:
         self.router_out = (
             self.logits
             if weight.dtype == torch.bfloat16
+            and scoring_func == "softmax"
+            and self.correction_bias is None
             else torch.zeros((1, e), dtype=weight.dtype, device=device)
+        )
+        self._scores_fp32 = (
+            torch.zeros((1, e), dtype=torch.float32, device=device)
+            if scoring_func != "softmax" or self.correction_bias is not None
+            else None
         )
         self.src = torch.zeros(k, **i32)
         self.dst = torch.zeros(k, **i32)
@@ -114,7 +149,16 @@ class Precopy:
             if x.dtype != self.weight.dtype:
                 x = x.to(self.weight.dtype)
             torch.mm(x, self.weight.t(), out=self.router_out)
-            if self.router_out is not self.logits:
+            if self._scores_fp32 is not None:
+                self._scores_fp32.copy_(self.router_out)
+                if self.scoring_func == "sqrtsoftplus":
+                    torch.sqrt(F.softplus(self._scores_fp32), out=self._scores_fp32)
+                elif self.scoring_func == "sigmoid":
+                    torch.sigmoid(self._scores_fp32, out=self._scores_fp32)
+                if self.correction_bias is not None:
+                    self._scores_fp32.add_(self.correction_bias)
+                self.logits.copy_(self._scores_fp32)
+            elif self.router_out is not self.logits:
                 self.logits.copy_(self.router_out)
             paged_experts_precopy_plan(
                 self.logits[0],
@@ -177,7 +221,10 @@ def maybe_log() -> None:
     if now < _LOG["next"]:
         return
     _LOG["next"] = now + LOG_EVERY_S
-    logger.debug("Paged experts: pre-copy %s", counts())
+    if _dsv4_precopy_enabled():
+        logger.info("Paged experts: pre-copy %s", counts())
+    else:
+        logger.debug("Paged experts: pre-copy %s", counts())
 
 
 def _routing_ok(moe) -> Optional[str]:
@@ -185,11 +232,14 @@ def _routing_ok(moe) -> Optional[str]:
     tk = getattr(getattr(moe, "topk", None), "topk_config", None)
     if tk is None:
         return "no TopK config"
-    if tk.scoring_func != "softmax":
+    allow_dsv4 = _dsv4_precopy_enabled()
+    if tk.scoring_func != "softmax" and not (
+        allow_dsv4 and tk.scoring_func in ("sqrtsoftplus", "sigmoid")
+    ):
         return f"scoring {tk.scoring_func!r}"
     if tk.use_grouped_topk or tk.custom_routing_function is not None:
         return "grouped or custom routing"
-    if getattr(tk, "correction_bias", None) is not None:
+    if getattr(tk, "correction_bias", None) is not None and not allow_dsv4:
         return "a correction bias"
     return None
 
@@ -253,7 +303,23 @@ def install(model) -> int:
             continue
         if stream is None:
             stream = create_device_stream(weight.device)
-        pre = Precopy(nxt_method, weight.data, top_k, stream)
+        tk_cfg = nxt.topk.topk_config
+        bias = getattr(tk_cfg, "correction_bias", None)
+        margin = _env_float("SGLANG_PAGED_EXPERTS_PRECOPY_MARGIN", MARGIN)
+        max_copies = _env_int("SGLANG_PAGED_EXPERTS_PRECOPY_MAX_COPIES", MAX_COPIES)
+        raw_blocks = os.environ.get("SGLANG_PAGED_EXPERTS_PRECOPY_BLOCKS")
+        blocks = int(raw_blocks) if raw_blocks and raw_blocks.strip() else None
+        pre = Precopy(
+            nxt_method,
+            weight.data,
+            top_k,
+            stream,
+            margin=margin,
+            max_copies=max_copies,
+            blocks=blocks,
+            scoring_func=tk_cfg.scoring_func,
+            correction_bias=bias.data if bias is not None else None,
+        )
         method.device_executor.precopy_next = pre
         precopies.append(pre)
     if skipped:
