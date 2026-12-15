@@ -109,6 +109,7 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     # Under PP, each stage's TP group stays on one node when nnodes == pp_size.
     if (
         config.replication == EngramReplication.PER_NODE
+        and cfg.nnodes > 1
         and (cfg.nnodes % cfg.pp_size != 0 or cfg.nnodes // cfg.pp_size > 1)
         and not is_npu()
     ):
