@@ -177,6 +177,7 @@ def get_pp_indices(
     pp_rank: int,
     pp_size: int,
     kv_source_layers: Optional[Sequence[int]] = None,
+    default_partition: Optional[Sequence[int]] = None,
 ) -> Tuple[int, int]:
     """Try to evenly distribute layers across partitions.
     If the number of layers is not divisible by the number of partitions,
@@ -200,6 +201,14 @@ def get_pp_indices(
                     f"SGLANG_PP_LAYER_PARTITION={partitions} splits the "
                     f"KV-sharing layers {start}-{end - 1} across pipeline stages."
                 )
+    elif default_partition is not None:
+        partitions = tuple(default_partition)
+        if len(partitions) != pp_size:
+            raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
+        if sum(partitions) != num_hidden_layers:
+            raise ValueError(
+                f"{sum(partitions)=} does not match {num_hidden_layers=}."
+            )
     elif shares_kv:
         partitions = _balanced_stage_sizes(
             [end - start for start, end in spans], pp_size

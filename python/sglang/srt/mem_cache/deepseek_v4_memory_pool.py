@@ -119,11 +119,20 @@ def collect_sources_by_ratio(
     sources_by_ratio: dict[int, List[int]] = {}
     for ratio in (4, 128, 1, 2):
         if ratio in (1, 2):
-            layers = [
-                l
-                for l in kv_source_layers
-                if l in stage and compression_ratios[l] == ratio
-            ]
+            # Include every KV source layer required by any layer in this stage
+            # (including a preceding ratio-1 source shadowed across a PP cut).
+            needed = set()
+            for idx in stage:
+                if compression_ratios[idx] != ratio:
+                    continue
+                srcs = [
+                    l
+                    for l in kv_source_layers
+                    if l <= idx and compression_ratios[l] == ratio
+                ]
+                if srcs:
+                    needed.add(max(srcs))
+            layers = sorted(needed)
         else:
             layers = [l for l in stage if compression_ratios[l] == ratio]
         if layers:

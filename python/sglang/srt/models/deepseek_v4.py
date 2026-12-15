@@ -4001,41 +4001,19 @@ DeepseekV4DecoderLayer = (
 )
 
 
-def _dsv41_kv_source_layers_for_pp(
-    config: DeepSeekV4Config, pp_size: int
-) -> Optional[List[int]]:
-    """Build per-layer KV-source indices for balanced zero-cross-stage PP splits.
-
-    Returns None when an explicit ``SGLANG_PP_LAYER_PARTITION`` is configured or
-    when grouping unbroken KV-sharing spans would badly unbalance stage sizes
-    (e.g., PP=3 on 40 layers where layers 20..39 share layer 20's KV cache).
-    """
-    kv_sources = getattr(config, "kv_source_layer_ids", None)
-    if pp_size <= 1 or not kv_sources:
-        return None
-    from sglang.srt.distributed.utils import (
-        _balanced_stage_sizes,
-        _kv_sharing_spans,
-        get_pp_layer_partition,
-    )
-
-    if get_pp_layer_partition(pp_size) is not None:
-        return None
-    ratios = config.compress_ratios
-    per_layer: List[int] = []
-    for idx in range(config.num_hidden_layers):
-        ratio = ratios[idx]
-        if ratio in (1, 2):
-            srcs = [l for l in kv_sources if l <= idx and ratios[l] == ratio]
-            per_layer.append(max(srcs) if srcs else idx)
-        else:
-            per_layer.append(idx)
-    spans = _kv_sharing_spans(per_layer)
-    if pp_size > len(spans):
-        return None
-    sizes = _balanced_stage_sizes([end - start for start, end in spans], pp_size)
-    even_max = (config.num_hidden_layers + pp_size - 1) // pp_size
-    return per_layer if max(sizes) <= even_max + 2 else None
+from sglang.srt.layers.attention.dsv4.pp_shadow_kv import (
+    dsv41_pp_partition,
+    dsv41_stage_bounds,
+    fp4_index_k_bytes_per_token,
+    gather_fp4_index_k_rows,
+    gather_kv_rows,
+    pack_candidate_blocks,
+    resolve_ratio1_kv_bytes_per_token,
+    scatter_fp4_index_k_rows,
+    scatter_kv_rows,
+    stage_cross_kv_source_layer,
+    unpack_candidate_blocks,
+)
 
 
 class DeepseekV4Model(nn.Module):
@@ -4126,10 +4104,47 @@ class DeepseekV4Model(nn.Module):
             stage_facts=functools.partial(hc_boundary.stages, config)
             if _is_cuda
             else None,
-            kv_source_layers=_dsv41_kv_source_layers_for_pp(
-                config, self.pp_group.world_size
-            ),
+            default_partition=dsv41_pp_partition(config, self.pp_group.world_size),
         )
+        self._pp_cross_kv_recv_layer: Optional[int] = None
+        self._pp_cross_kv_send_layer: Optional[int] = None
+        self._pp_cross_cand_recv = False
+        self._pp_cross_cand_send = False
+        if (
+            self.pp_group.world_size > 1
+            and getattr(config, "model_type", None) == "deepseek_v41"
+        ):
+            self._pp_cross_kv_recv_layer = stage_cross_kv_source_layer(
+                config, self.start_layer, self.end_layer
+            )
+            if not self.pp_group.is_last_rank:
+                next_start, next_end = dsv41_stage_bounds(
+                    config, self.pp_group.world_size, self.pp_group.rank_in_group + 1
+                )
+                self._pp_cross_kv_send_layer = stage_cross_kv_source_layer(
+                    config, next_start, next_end
+                )
+            cand_src = getattr(config, "candidate_source_layer_id", -1)
+            cand_blocks = int(getattr(config, "candidate_topk_blocks", 0) or 0)
+            self._pp_cross_cand_recv = (
+                self._pp_cross_kv_recv_layer is not None
+                and cand_blocks > 0
+                and cand_src == self._pp_cross_kv_recv_layer
+            )
+            self._pp_cross_cand_send = (
+                self._pp_cross_kv_send_layer is not None
+                and cand_blocks > 0
+                and cand_src == self._pp_cross_kv_send_layer
+            )
+            if self._pp_cross_kv_recv_layer is not None:
+                logger.info(
+                    "DeepSeek-V4.1 PP rank %d [%d, %d): shadow ratio-1 KV/index from layer %d (candidates=%s)",
+                    self.pp_group.rank_in_group,
+                    self.start_layer,
+                    self.end_layer,
+                    self._pp_cross_kv_recv_layer,
+                    self._pp_cross_cand_recv,
+                )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -4833,6 +4848,45 @@ class DeepseekV4Model(nn.Module):
             if self.hc_pre_from_prev_sublayer:
                 initial_pre = pp_proxy_tensors["hc_pre"]
 
+        attn_backend = get_attn_backend()
+        if (
+            not self.pp_group.is_first_rank
+            and self._pp_cross_kv_recv_layer is not None
+            and pp_proxy_tensors is not None
+        ):
+            num_tokens = hidden_states.shape[0]
+            meta = getattr(attn_backend, "forward_metadata", None)
+            core = getattr(meta, "core_metadata", None) if meta is not None else None
+            if (
+                num_tokens > 0
+                and core is not None
+                and core.c1_out_loc is not None
+            ):
+                pool = forward_batch.token_to_kv_pool
+                src_layer = self._pp_cross_kv_recv_layer
+                local_slot = pool.sources_by_ratio[1].index(src_layer)
+                kv_pool = pool.kv_pools[1]
+                idx_pool = pool.index_pools[1]
+                loc = core.c1_out_loc[:num_tokens]
+                scatter_kv_rows(
+                    kv_pool.kv_buffer[local_slot],
+                    loc,
+                    pp_proxy_tensors["dsv4_kv_src"][:num_tokens],
+                    kv_pool.page_size,
+                    kv_pool.kv_layout,
+                )
+                scatter_fp4_index_k_rows(
+                    idx_pool.index_k_with_scale_buffer[local_slot],
+                    loc,
+                    pp_proxy_tensors["dsv4_idx_k_src"][:num_tokens],
+                    idx_pool.index_page_size,
+                    idx_pool.index_head_dim,
+                )
+            if self._pp_cross_cand_recv and meta is not None and "dsv4_cand_blocks" in pp_proxy_tensors.tensors:
+                meta.candidate_metadata = unpack_candidate_blocks(
+                    pp_proxy_tensors["dsv4_cand_blocks"][:num_tokens], forward_batch
+                )
+
         if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
             input_ids_global = torch.empty(
                 (get_global_dp_buffer_len(), 1),
@@ -4856,7 +4910,6 @@ class DeepseekV4Model(nn.Module):
             else None
         )
 
-        attn_backend = get_attn_backend()
         if _is_npu and forward_batch.attn_cp_metadata is not None:
             attn_backend.prepare_dsv4_cp_metadata(forward_batch)
             local_positions = getattr(forward_batch, "dsv4_cp_local_positions", None)
@@ -4982,6 +5035,56 @@ class DeepseekV4Model(nn.Module):
             if self.hc_pre_from_prev_sublayer:
                 assert last_pre is not None
                 proxy["hc_pre"] = last_pre.contiguous()
+            if self._pp_cross_kv_send_layer is not None:
+                num_tokens = hidden_states.shape[0]
+                pool = forward_batch.token_to_kv_pool
+                src_layer = self._pp_cross_kv_send_layer
+                local_slot = pool.sources_by_ratio[1].index(src_layer)
+                kv_pool = pool.kv_pools[1]
+                idx_pool = pool.index_pools[1]
+                meta = getattr(attn_backend, "forward_metadata", None)
+                core = (
+                    getattr(meta, "core_metadata", None) if meta is not None else None
+                )
+                if (
+                    num_tokens > 0
+                    and core is not None
+                    and core.c1_out_loc is not None
+                ):
+                    loc = core.c1_out_loc[:num_tokens]
+                    proxy["dsv4_kv_src"] = gather_kv_rows(
+                        kv_pool.kv_buffer[local_slot],
+                        loc,
+                        kv_pool.page_size,
+                        kv_pool.kv_layout,
+                    )
+                    proxy["dsv4_idx_k_src"] = gather_fp4_index_k_rows(
+                        idx_pool.index_k_with_scale_buffer[local_slot],
+                        loc,
+                        idx_pool.index_page_size,
+                        idx_pool.index_head_dim,
+                    )
+                else:
+                    proxy["dsv4_kv_src"] = hidden_states.new_empty(
+                        (num_tokens, kv_pool.kv_layout.bytes_per_token),
+                        dtype=torch.uint8,
+                    )
+                    proxy["dsv4_idx_k_src"] = hidden_states.new_empty(
+                        (num_tokens, fp4_index_k_bytes_per_token(idx_pool.index_head_dim)),
+                        dtype=torch.uint8,
+                    )
+                if self._pp_cross_cand_send:
+                    published = (
+                        getattr(meta, "candidate_metadata", None)
+                        if meta is not None
+                        else None
+                    )
+                    proxy["dsv4_cand_blocks"] = pack_candidate_blocks(
+                        published,
+                        num_tokens,
+                        int(self.config.candidate_topk_blocks),
+                        hidden_states.device,
+                    )
             return PPProxyTensors(proxy)
 
         pre_hc_head = hidden_states.flatten(1)
@@ -5166,6 +5269,20 @@ class DeepseekV4ForCausalLM(
             return specs
         if self.model.hc_pre_from_prev_sublayer:
             specs["hc_pre"] = ((self.model.hc_mult,), torch.float32)
+        if self.model._pp_cross_kv_recv_layer is not None:
+            specs["dsv4_kv_src"] = (
+                (resolve_ratio1_kv_bytes_per_token(),),
+                torch.uint8,
+            )
+            specs["dsv4_idx_k_src"] = (
+                (fp4_index_k_bytes_per_token(int(self.config.index_head_dim)),),
+                torch.uint8,
+            )
+            if self.model._pp_cross_cand_recv:
+                specs["dsv4_cand_blocks"] = (
+                    (int(self.config.candidate_topk_blocks),),
+                    torch.int32,
+                )
         return specs
 
     @torch.inference_mode()

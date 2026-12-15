@@ -161,11 +161,26 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        decode_mask = published.decode_mask if published is not None else None
+        if (
+            decode_mask is None
+            and published is not None
+            and (get_platform().is_sm90 or get_platform().is_sm120)
+        ):
+            lmax = min(
+                inputs.paged_metadata.max_compressed_seq_len,
+                self.req_to_token.shape[1] // inputs.compress_ratio,
+            )
+            if lmax > 0:
+                decode_mask = candidate_block_mask(
+                    published.blocks, lmax, self.block_size
+                )
+                published.decode_mask = decode_mask
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            candidate_mask=published.decode_mask if published is not None else None,
+            candidate_mask=decode_mask,
             compute_topk_plan=self.selector.needs_topk_plan,
         )
         if d is None:
