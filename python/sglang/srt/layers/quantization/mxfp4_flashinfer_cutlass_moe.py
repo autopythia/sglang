@@ -214,7 +214,13 @@ class Mxfp4FlashinferCutlassMoEMethod:
             ):
                 raise ValueError("SM120 FlashInfer MXFP4 weights must be contiguous.")
             for scale_u8 in (w13_scale_u8, w2_scale_u8):
-                scale_u8.copy_(block_scale_interleave(scale_u8).reshape_as(scale_u8))
+                if scale_u8.is_cuda:
+                    scale_u8.copy_(block_scale_interleave(scale_u8).reshape_as(scale_u8))
+                else:
+                    interleaved = block_scale_interleave(scale_u8.cuda()).reshape_as(
+                        scale_u8
+                    )
+                    scale_u8.copy_(interleaved.cpu())
         else:
             if self._use_sm90_humming:
                 from flashinfer.fused_moe import (

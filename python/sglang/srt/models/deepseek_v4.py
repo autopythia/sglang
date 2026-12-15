@@ -4104,6 +4104,25 @@ class DeepseekV4Model(nn.Module):
             stage_facts=functools.partial(hc_boundary.stages, config)
             if _is_cuda
             else None,
+            offloader_kwargs=dict(
+                submodule_accessor=lambda layer: (
+                    layer.mlp.experts
+                    if isinstance(layer.mlp, deepseek_v2.DeepseekV2MoE)
+                    else layer.mlp
+                ),
+                whitelist_param_names_creator=lambda module: (
+                    [
+                        name
+                        for name in (
+                            "w13_weight",
+                            "w2_weight",
+                            "w13_weight_scale_inv",
+                            "w2_weight_scale_inv",
+                        )
+                        if isinstance(getattr(module, name, None), torch.nn.Parameter)
+                    ]
+                ),
+            ),
             default_partition=dsv41_pp_partition(config, self.pp_group.world_size),
         )
         self._pp_cross_kv_recv_layer: Optional[int] = None
