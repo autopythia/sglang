@@ -67,7 +67,10 @@ class EagerExecutor:
             )
         out = self._run(layer, dispatch_output)
         if r is not None:
-            r.store_from(self.policy)
+            r.store_from(
+                self.policy,
+                expert_row=self.store.expert_row if self.store.is_exclusive else None,
+            )
         return out
 
     def _run(self, layer, dispatch_output):
@@ -90,7 +93,17 @@ class EagerExecutor:
         counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=ids.device)
         counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
         r = self.device_residency
-        routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
+        routed = (
+            counts.tolist()
+            if r is None
+            else r.load_into(
+                self.policy,
+                counts,
+                expert_row_out=(
+                    self.store.expert_row if self.store.is_exclusive else None
+                ),
+            )
+        )
         distinct = [e for e in range(self.num_experts) if routed[e]]
         with self.store.host_planned():
             waves = plan_waves(
@@ -120,7 +133,12 @@ class EagerExecutor:
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
         for w, wave in enumerate(waves):
-            self.store.page_in(layer=layer, loads=wave.loads)
+            if self.store.is_exclusive:
+                self.store.page_in(
+                    layer=layer, loads=wave.loads, evicted=wave.evicted
+                )
+            else:
+                self.store.page_in(layer=layer, loads=wave.loads)
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.
@@ -179,7 +197,10 @@ class DeviceExecutor:
         self.ep_start = int(ep_start)
 
     def run(self, layer, dispatch_output):
-        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_decide,
+            paged_experts_decide_exclusive,
+        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         r = self.residency
@@ -199,19 +220,35 @@ class DeviceExecutor:
             decide_ids = topk_ids
         run_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         run_w = torch.empty(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
-        paged_experts_decide(
-            decide_ids.flatten().to(torch.int32),
-            topk_weights.flatten().to(torch.float32),
-            r.step,
-            r.slot_expert,
-            r.expert_slot,
-            r.slot_lastuse,
-            r.src,
-            r.dst,
-            r.count,
-            run_ids.view(-1),
-            run_w.view(-1),
-        )
+        if self.store.is_exclusive:
+            paged_experts_decide_exclusive(
+                decide_ids.flatten().to(torch.int32),
+                topk_weights.flatten().to(torch.float32),
+                r.step,
+                r.slot_expert,
+                r.expert_slot,
+                r.expert_row,
+                r.slot_lastuse,
+                r.src,
+                r.dst,
+                r.count,
+                run_ids.view(-1),
+                run_w.view(-1),
+            )
+        else:
+            paged_experts_decide(
+                decide_ids.flatten().to(torch.int32),
+                topk_weights.flatten().to(torch.float32),
+                r.step,
+                r.slot_expert,
+                r.expert_slot,
+                r.slot_lastuse,
+                r.src,
+                r.dst,
+                r.count,
+                run_ids.view(-1),
+                run_w.view(-1),
+            )
         if r.stat_misses is not None:
             r.stat_misses.add_(r.count)
             r.stat_steps.add_(1)

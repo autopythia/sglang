@@ -31,6 +31,18 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def exclusive_enabled() -> bool:
+    """Whether in-memory exclusive GPU+Host expert paging is enabled
+    (``SGLANG_PAGED_EXPERTS_EXCLUSIVE=1``): only the ``E - K`` non-resident
+    experts are kept in pinned host memory, and GPU evictions swap in place
+    with the incoming expert's host row."""
+    return os.environ.get("SGLANG_PAGED_EXPERTS_EXCLUSIVE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     """Page-locked host memory of exactly the tensor's size (torch's pinned allocator rounds
     every allocation up to a power of two): shared memory of that size, registered with CUDA
@@ -108,14 +120,17 @@ class HostExpertStore:
     method may rebind them after loading.
     """
 
-    def __init__(self, rows: RowsLike, num_experts: int):
+    is_exclusive: bool = False
+
+    def __init__(self, rows: RowsLike, num_experts: int, *, pin: bool = True):
+        self._pin = pin
         self.host: Dict[str, torch.Tensor] = {
             name: self._alloc((num_experts, *shape), dtype)
             for name, (shape, dtype) in rows.items()
         }
 
     def _alloc(self, shape, dtype: torch.dtype) -> torch.Tensor:
-        if math.prod(shape) == 0:
+        if not self._pin or math.prod(shape) == 0:
             return torch.empty(shape, dtype=dtype, device="cpu")
         return pinned_host(shape, dtype)
 
@@ -185,6 +200,124 @@ class HostExpertStore:
 
     def resolve_pending(self) -> None:
         """Finish what the last ``gather`` left to the host."""
+
+
+class ExclusiveHostExpertStore(HostExpertStore):
+    """Holds only the ``E - K`` non-resident experts in pinned host rows (exclusive with
+    the ``K`` GPU slots: every expert lives in either one GPU slot or one host row, never
+    both). On a GPU miss, the evicted expert and incoming expert swap places in full-duplex
+    UVA memory without temporary buffers or disk I/O."""
+
+    is_exclusive: bool = True
+
+    def __init__(
+        self,
+        rows: RowsLike,
+        *,
+        num_resident: int,
+        num_experts: int,
+        pin: bool = True,
+    ):
+        num_rows = num_experts - num_resident
+        if num_rows <= 0:
+            raise ValueError(
+                f"ExclusiveHostExpertStore requires num_resident ({num_resident}) < "
+                f"num_experts ({num_experts})"
+            )
+        self.num_resident = num_resident
+        self.num_experts = num_experts
+        self.num_rows = num_rows
+        # Logical expert -> host row in [0, E - K), or -1 if currently resident on GPU.
+        # Initially slots 0..K-1 hold experts 0..K-1 and host rows 0..R-1 hold K..E-1.
+        self.expert_row: List[int] = [-1] * num_resident + list(range(num_rows))
+        self._gather_args = None
+        super().__init__(rows, num_rows, pin=pin)
+
+    @classmethod
+    def from_full_store(
+        cls,
+        full_store: HostExpertStore,
+        *,
+        num_resident: int,
+        num_experts: int,
+        pin: bool = True,
+    ) -> "ExclusiveHostExpertStore":
+        """Shrink an inclusive ``E``-expert staging store into an exclusive ``E - K``-row
+        pinned store holding experts ``num_resident..num_experts-1``."""
+        rows: RowsLike = {
+            name: (tuple(t.shape[1:]), t.dtype) for name, t in full_store.host.items()
+        }
+        store = cls(
+            rows, num_resident=num_resident, num_experts=num_experts, pin=pin
+        )
+        for name, dst in store.host.items():
+            dst.copy_(full_store.host[name][num_resident:])
+        return store
+
+    def bind(self, layer, device_planned: bool) -> None:
+        if device_planned:
+            self.bind_device_gather(layer)
+            return
+        first_name = next(iter(self.host), None)
+        if first_name is not None and self._pin and getattr(layer, first_name).is_cuda:
+            try:
+                self.bind_device_gather(layer)
+            except RuntimeError:
+                self._gather_args = None
+
+    def page_in(
+        self,
+        layer,
+        loads: Sequence[Tuple[int, int]],
+        evicted: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Swap each ``(new_expert, slot)`` with the evicted expert in ``slot``."""
+        if not loads:
+            return
+        if evicted is None or len(evicted) != len(loads):
+            raise RuntimeError(
+                "Paged experts (exclusive): page_in requires evicted expert ids matching loads"
+            )
+        swap_rows: List[int] = []
+        swap_slots: List[int] = []
+        for (new_e, slot), old_e in zip(loads, evicted):
+            row = self.expert_row[new_e]
+            if row < 0:
+                raise RuntimeError(
+                    f"Paged experts (exclusive): incoming expert {new_e} is not in host store"
+                )
+            self.expert_row[new_e] = -1
+            self.expert_row[old_e] = row
+            swap_rows.append(row)
+            swap_slots.append(slot)
+        if self._gather_args is not None:
+            from sglang.kernels.ops.moe.paged_experts import paged_experts_swap
+
+            dev = self._gather_args[0].device
+            rows_t = torch.tensor(swap_rows, dtype=torch.int32, device=dev)
+            slots_t = torch.tensor(swap_slots, dtype=torch.int32, device=dev)
+            count_t = torch.tensor([len(swap_rows)], dtype=torch.int32, device=dev)
+            paged_experts_swap(*self._gather_args, rows_t, slots_t, count_t, blocks=256)
+            return
+        for name, host in self.host.items():
+            gpu = getattr(layer, name).data
+            for row, slot in zip(swap_rows, swap_slots):
+                saved = gpu[slot].clone()
+                gpu[slot].copy_(host[row])
+                host[row].copy_(saved)
+
+    def gather(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        count: torch.Tensor,
+        blocks: int = 256,
+    ) -> None:
+        """Swap host rows ``src[i]`` with GPU slots ``dst[i]`` in place for ``i < count[0]``
+        (device-planned / CUDA-graph-capturable)."""
+        from sglang.kernels.ops.moe.paged_experts import paged_experts_swap
+
+        paged_experts_swap(*self._gather_args, src, dst, count, blocks=blocks)
 
 
 class ExpertLoads:

@@ -12,7 +12,7 @@ import atexit
 import logging
 import os
 import time
-from typing import AbstractSet, List, Tuple
+from typing import AbstractSet, List, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -73,6 +73,8 @@ class Wave(msgspec.Struct, frozen=True):
     experts: List[int]  # logical expert ids served by this wave
     slots: List[int]  # the GPU slot of each expert, same order
     loads: List[Tuple[int, int]]  # (expert, slot) pairs to page in before the wave runs
+    # Parallel to ``loads``: the logical expert id evicted from each slot (used by exclusive store).
+    evicted: List[int] = msgspec.field(default_factory=list)
 
 
 class LRUPolicy:
@@ -90,14 +92,19 @@ class LRUPolicy:
             if e in self.resident:
                 self.resident.move_to_end(e)
         loads = []
+        evicted = []
         for e in experts:
             if e not in self.resident:
                 # Every expert of this wave sits at the LRU tail, so the head is never one of them.
-                _, slot = self.resident.popitem(last=False)
+                old_e, slot = self.resident.popitem(last=False)
                 self.resident[e] = slot
                 loads.append((e, slot))
+                evicted.append(old_e)
         return Wave(
-            experts=experts, slots=[self.resident[e] for e in experts], loads=loads
+            experts=experts,
+            slots=[self.resident[e] for e in experts],
+            loads=loads,
+            evicted=evicted,
         )
 
 
@@ -125,14 +132,23 @@ class DeviceResidency:
     """The LRU residency state on the GPU, which the decide kernel updates in place, plus the
     buffers of its page-in plan. Slots start holding experts 0..K-1, like ``LRUPolicy``."""
 
-    def __init__(self, num_experts: int, num_slots: int, device):
+    def __init__(
+        self, num_experts: int, num_slots: int, device, *, exclusive: bool = False
+    ):
         self.num_experts = num_experts
         self.num_slots = num_slots
+        self.exclusive = exclusive
         i32 = dict(dtype=torch.int32, device=device)
         self.step = torch.zeros(1, **i32)
         self.slot_expert = torch.arange(num_slots, **i32)
         self.expert_slot = torch.full((num_experts,), -1, **i32)
         self.expert_slot[:num_slots] = self.slot_expert
+        self.expert_row: Optional[torch.Tensor] = None
+        if exclusive:
+            num_rows = num_experts - num_slots
+            self.expert_row = torch.full((num_experts,), -1, **i32)
+            if num_rows > 0:
+                self.expert_row[num_slots:] = torch.arange(num_rows, **i32)
         self.slot_lastuse = torch.zeros(num_slots, **i32)
         self.src = torch.zeros(num_slots, **i32)
         self.dst = torch.zeros(num_slots, **i32)
@@ -154,20 +170,39 @@ class DeviceResidency:
                 _STATS_ATEXIT_REGISTERED = True
                 atexit.register(log_device_stats, force=True)
 
-    def load_into(self, policy: LRUPolicy, counts: torch.Tensor) -> List[int]:
+    def load_into(
+        self,
+        policy: LRUPolicy,
+        counts: torch.Tensor,
+        *,
+        expert_row_out: Optional[List[int]] = None,
+    ) -> List[int]:
         """Make ``policy`` hold this state: the same residents, least recently used first. The
         state is read with ``counts`` (a step's routed entries per expert) in one copy, and
         ``counts`` is returned."""
         k = self.slot_expert.numel()
-        host = torch.cat(
-            [self.slot_expert, self.slot_lastuse, self.step, counts]
-        ).tolist()
+        parts = [self.slot_expert, self.slot_lastuse, self.step]
+        if self.expert_row is not None:
+            parts.append(self.expert_row)
+        parts.append(counts)
+        host = torch.cat(parts).tolist()
         experts, lastuse, self._step = host[:k], host[k : 2 * k], host[2 * k]
+        offset = 2 * k + 1
+        if self.expert_row is not None:
+            e = self.expert_row.numel()
+            if expert_row_out is not None:
+                expert_row_out[:] = host[offset : offset + e]
+            offset += e
         order = sorted(range(k), key=lambda s: (lastuse[s], s))
         policy.resident = OrderedDict((experts[s], s) for s in order)
-        return host[2 * k + 1 :]
+        return host[offset:]
 
-    def store_from(self, policy: LRUPolicy) -> None:
+    def store_from(
+        self,
+        policy: LRUPolicy,
+        *,
+        expert_row: Optional[Sequence[int]] = None,
+    ) -> None:
         """Make this state hold ``policy``'s, its recency order as the last steps, in one
         upload that does not wait for the GPU."""
         k, e, base = self.slot_expert.numel(), self.expert_slot.numel(), self._step
@@ -176,12 +211,20 @@ class DeviceResidency:
             slot_expert[slot] = expert
             lastuse[slot] = base + rank
             expert_slot[expert] = slot
-        host = torch.tensor(
-            slot_expert + lastuse + [base + k] + expert_slot, dtype=torch.int32
-        )
+        flat = slot_expert + lastuse + [base + k] + expert_slot
+        splits = [k, k, 1, e]
+        states = [self.slot_expert, self.slot_lastuse, self.step, self.expert_slot]
+        if self.expert_row is not None:
+            if expert_row is None or len(expert_row) != e:
+                raise RuntimeError(
+                    "Paged experts (exclusive): store_from requires expert_row of length E"
+                )
+            flat.extend(expert_row)
+            splits.append(e)
+            states.append(self.expert_row)
+        host = torch.tensor(flat, dtype=torch.int32)
         if self.step.is_cuda:
             host = host.pin_memory()
         host = host.to(self.step.device, non_blocking=True)
-        states = (self.slot_expert, self.slot_lastuse, self.step, self.expert_slot)
-        for state, new in zip(states, host.split([k, k, 1, e])):
+        for state, new in zip(states, host.split(splits)):
             state.copy_(new)

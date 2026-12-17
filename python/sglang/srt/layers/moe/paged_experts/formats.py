@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 
 from sglang.srt.layers.moe.paged_experts.store import (
+    ExclusiveHostExpertStore,
     ExpertLoads,
     HostExpertStore,
     rows_like,
@@ -223,6 +224,8 @@ def build_store(
     step: PostLoad,
     store: Optional[HostExpertStore] = None,
     first_done: bool = False,
+    *,
+    pin: bool = True,
 ) -> HostExpertStore:
     """Every expert's paged rows, K experts at a time: ``step`` on each chunk of the loads,
     into ``store`` (a new pinned store if None); ``first_done``: chunk 0's rows are in
@@ -255,11 +258,108 @@ def build_store(
                 continue
             first = step.run(experts)  # also gives the paged layout
             if store is None:
-                store = HostExpertStore(step.rows_like, num_experts)
+                store = HostExpertStore(step.rows_like, num_experts, pin=pin)
             for name, rows in first.items():
                 store.host[name][: len(experts)].copy_(rows)
             first = rows = None  # the next chunk's run builds another K-slot table
         step.check_mixing(store)
+    finally:
+        loads.keep.difference_update(mixing)
+        loads.page_out(mixing)
+    return store
+
+
+def build_exclusive_store(
+    step: PostLoad,
+    num_resident: int,
+    *,
+    pin: bool = True,
+) -> ExclusiveHostExpertStore:
+    """Build an exclusive ``E - K``-row pinned host store directly for fixed-``K`` loading,
+    leaving experts ``0..K-1`` resident on the GPU layer without ever allocating a full
+    ``E``-expert host store."""
+    loads = step.loads
+    num_experts, num_slots = loads.num_experts, loads.num_slots
+    if num_slots != num_resident or num_resident >= num_experts:
+        raise ValueError(
+            f"build_exclusive_store requires num_slots == num_resident < num_experts "
+            f"(got num_slots={num_slots}, num_resident={num_resident}, num_experts={num_experts})"
+        )
+    host_chunks = [
+        list(range(start, min(start + num_slots, num_experts)))
+        for start in range(num_resident, num_experts, num_slots)
+    ]
+    if not step.repacks:
+        store = ExclusiveHostExpertStore(
+            step.rows_like,
+            num_resident=num_resident,
+            num_experts=num_experts,
+            pin=pin,
+        )
+        for experts in host_chunks:
+            off = experts[0] - num_resident
+            out = {n: h[off : off + len(experts)] for n, h in store.host.items()}
+            loads.rows(experts, out)
+        chunk0 = list(range(0, num_resident))
+        gpu_rows = loads.rows(chunk0)
+        e0_before = {name: rows[0].clone() for name, rows in gpu_rows.items()}
+        for name, rows in gpu_rows.items():
+            getattr(step.layer, name).data.copy_(rows)
+        gpu_rows = None
+        step.base_method.process_weights_after_loading(step.layer)
+        created = set(expert_params(step.layer, num_slots)) - set(store.host)
+        if created:
+            raise RuntimeError(
+                f"Paged experts: {type(step.base_method).__name__} creates per-expert "
+                f"{sorted(created)} after loading, which the host store does not hold"
+            )
+        for name, before in e0_before.items():
+            gpu = getattr(step.layer, name).data[0]
+            if not torch.equal(gpu, before.to(gpu.device)):
+                raise RuntimeError(
+                    f"Paged experts: {type(step.base_method).__name__} transforms {name} "
+                    "after loading, which the host store does not replicate"
+                )
+        return store
+
+    mixing = [e for e in step.mixing_experts() if e not in loads.keep]
+    loads.keep.update(mixing)
+    store: Optional[ExclusiveHostExpertStore] = None
+    try:
+        loads.read_ahead(host_chunks[0])
+        for i, experts in enumerate(host_chunks):
+            if i + 1 < len(host_chunks):
+                loads.read_ahead(host_chunks[i + 1])
+            if i == 0:
+                first = step.run(experts)
+                store = ExclusiveHostExpertStore(
+                    step.rows_like,
+                    num_resident=num_resident,
+                    num_experts=num_experts,
+                    pin=pin,
+                )
+                for name, rows in first.items():
+                    store.host[name][: len(experts)].copy_(rows)
+                first = None
+            else:
+                off = experts[0] - num_resident
+                out = {n: h[off : off + len(experts)] for n, h in store.host.items()}
+                step.run(experts, out)
+        assert store is not None
+        mix_experts = step.mixing_experts()
+        if mix_experts:
+            # mix_experts is 1..K, so its last entry is expert K == store.host[name][0].
+            for name, rows in step.run(mix_experts).items():
+                if not same_bytes(rows[-1].cpu(), store.host[name][0]):
+                    raise RuntimeError(
+                        f"Paged experts: {type(step.base_method).__name__}'s post-load step "
+                        f"does not treat each expert on its own ({name}), so it cannot run K "
+                        "at a time"
+                    )
+        # Run chunk 0 (0..K-1) last so the GPU layer's K slots hold experts 0..K-1 in place.
+        chunk0 = list(range(0, num_resident))
+        loads.read_ahead(chunk0)
+        step.run(chunk0)
     finally:
         loads.keep.difference_update(mixing)
         loads.page_out(mixing)

@@ -23,7 +23,9 @@ def _jit_module() -> Module:
         cuda_files=["moe/paged_experts.cuh"],
         cuda_wrappers=[
             ("paged_experts_decide", "paged_experts_decide"),
+            ("paged_experts_decide_exclusive", "paged_experts_decide_exclusive"),
             ("paged_experts_gather", "paged_experts_gather"),
+            ("paged_experts_swap", "paged_experts_swap"),
             ("paged_experts_rows_to_slots", "paged_experts_rows_to_slots"),
             ("paged_experts_tiered_plan", "paged_experts_tiered_plan"),
             ("paged_experts_await_rows", "paged_experts_await_rows"),
@@ -75,6 +77,40 @@ def paged_experts_decide(
     )
 
 
+def paged_experts_decide_exclusive(
+    topk: torch.Tensor,
+    topk_weights: torch.Tensor,
+    step: torch.Tensor,
+    slot_expert: torch.Tensor,
+    expert_slot: torch.Tensor,
+    expert_row: torch.Tensor,
+    slot_lastuse: torch.Tensor,
+    host_rows: torch.Tensor,
+    dst: torch.Tensor,
+    count: torch.Tensor,
+    run_ids: torch.Tensor,
+    run_w: torch.Tensor,
+) -> None:
+    """Exclusive-mode LRU residency decision: updates ``slot_expert``, ``expert_slot``,
+    ``expert_row`` (``[E]``: host row in ``[0, E - K)`` when non-resident, ``-1`` when on GPU),
+    and ``slot_lastuse`` in place; writes pairwise-disjoint swap pairs ``(host_rows[i], dst[i])``
+    for ``i < count[0]`` and runner inputs ``(run_ids, run_w)``."""
+    _jit_module().paged_experts_decide_exclusive(
+        topk,
+        topk_weights,
+        step,
+        slot_expert,
+        expert_slot,
+        expert_row,
+        slot_lastuse,
+        host_rows,
+        dst,
+        count,
+        run_ids,
+        run_w,
+    )
+
+
 def paged_experts_gather(
     hosts: torch.Tensor,
     gpus: torch.Tensor,
@@ -94,6 +130,22 @@ def paged_experts_gather(
     """
     _jit_module().paged_experts_gather(
         hosts, gpus, row_bytes, src, dst, count, int(blocks)
+    )
+
+
+def paged_experts_swap(
+    hosts: torch.Tensor,
+    gpus: torch.Tensor,
+    row_bytes: torch.Tensor,
+    host_rows: torch.Tensor,
+    dst: torch.Tensor,
+    count: torch.Tensor,
+    blocks: int = 256,
+) -> None:
+    """Swap exclusive pinned host rows ``host_rows[i]`` with GPU slots ``dst[i]`` in place for
+    ``i < count[0]`` across all paged tensors of a layer in one launch."""
+    _jit_module().paged_experts_swap(
+        hosts, gpus, row_bytes, host_rows, dst, count, int(blocks)
     )
 
 

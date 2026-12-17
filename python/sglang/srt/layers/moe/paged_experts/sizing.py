@@ -312,7 +312,7 @@ class ExpertSlotSizing:
             )
             max_bs = int(t.item())
         _cap_decode_capture_batch_sizes(max_bs)
-        self._log(ks, num_experts, row, kv_tokens, short)
+        self._log(ks, num_experts, row, kv_tokens, short, methods=methods)
         return ks
 
     @staticmethod
@@ -344,7 +344,7 @@ class ExpertSlotSizing:
                 "set --paged-experts-num-resident"
             ) from e
 
-    def _log(self, ks, num_experts, row, kv_tokens, short) -> None:
+    def _log(self, ks, num_experts, row, kv_tokens, short, *, methods=()) -> None:
         floor = self.floor
         k_text = str(min(ks)) if min(ks) == max(ks) else f"{min(ks)}-{max(ks)}"
         at_once = (
@@ -362,11 +362,19 @@ class ExpertSlotSizing:
                 f"EP {getattr(parallel, 'moe_ep_rank', 0)}/{parallel.ep_size}"
             )
         pp_tag = f"[{' '.join(rank_tags)}] " if rank_tags else ""
-        full_tag = (
-            " (all resident; host store released)"
-            if all(k == e for k, e in zip(ks, num_experts))
-            else ""
-        )
+        if all(k == e for k, e in zip(ks, num_experts)):
+            host_tag = " (all resident; host store released)"
+        elif any(getattr(m.store, "is_exclusive", False) for m in methods):
+            excl_gib = (
+                sum((e - k) * r for k, e, r in zip(ks, num_experts, row)) / _GIB
+            )
+            saved_gib = sum(k * r for k, r in zip(ks, row)) / _GIB
+            host_tag = (
+                f" (exclusive host store: {excl_gib:.2f} GiB pinned, "
+                f"saved {saved_gib:.2f} GiB host RAM)"
+            )
+        else:
+            host_tag = ""
         logger.info(
             "%sPaged experts: K=%s of %d experts per MoE layer resident (%.2f GiB)%s; KV cache "
             "%d tokens%s (aim %d: %s)%s. To pin: --paged-experts-num-resident %d",
@@ -374,7 +382,7 @@ class ExpertSlotSizing:
             k_text,
             max(num_experts),
             sum(k * r for k, r in zip(ks, row)) / _GIB,
-            full_tag,
+            host_tag,
             kv_tokens,
             at_once,
             floor.tokens,

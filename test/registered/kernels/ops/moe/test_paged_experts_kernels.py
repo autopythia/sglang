@@ -11,10 +11,12 @@ import torch
 
 from sglang.kernels.ops.moe.paged_experts import (
     paged_experts_decide,
+    paged_experts_decide_exclusive,
     paged_experts_gather,
     paged_experts_host_device_pointer,
     paged_experts_precopy_plan,
     paged_experts_rows_to_slots,
+    paged_experts_swap,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -199,6 +201,118 @@ class TestPagedExpertsKernels(CustomTestCase):
             for e, s in ((5, 2), (63, 0), (17, 15)):
                 self.assertTrue(torch.equal(gpu[s].cpu(), host[e]))
             self.assertFalse(gpu[1].any())  # untouched
+
+    def test_decide_exclusive_and_swap_preserve_all_experts_and_capture(self):
+        """Exclusive decide + in-place full-duplex swap keep all E experts bit-exact across
+        every row-width alignment (16B/4B/2B), preserve the GPU/host bijection, match the LRU
+        reference, and work inside CUDA graph capture & replay."""
+        from sglang.srt.layers.moe.paged_experts.store import ExclusiveHostExpertStore
+
+        rows_spec = {
+            "w16": ((8, 32), torch.bfloat16),  # 512B (16-byte loads)
+            "w4": ((3,), torch.float32),  # 12B (4-byte loads)
+            "w2": ((3,), torch.bfloat16),  # 6B (2-byte loads)
+        }
+        full = {
+            "w16": torch.randn(E, 8, 32, dtype=torch.bfloat16),
+            "w4": torch.randn(E, 3, dtype=torch.float32),
+            "w2": torch.randn(E, 3, dtype=torch.bfloat16),
+        }
+        store = ExclusiveHostExpertStore(rows_spec, num_resident=K, num_experts=E)
+        gpus = {}
+        for name, t in full.items():
+            store.host[name].copy_(t[K:])
+            gpus[name] = t[:K].to("cuda", copy=True)
+        self.assertEqual(store.host["w16"].shape[0], E - K)
+        self.assertTrue(store.host["w16"].is_pinned())
+
+        args = _gather_args(
+            [store.host[n] for n in rows_spec], [gpus[n] for n in rows_spec]
+        )
+        state = _State(num_experts=E, num_slots=K)
+        expert_row = torch.full((E,), -1, dtype=torch.int32, device="cuda")
+        expert_row[K:] = torch.arange(E - K, dtype=torch.int32, device="cuda")
+        ref = _Reference(num_slots=K)
+        gen = torch.Generator().manual_seed(42)
+
+        def _check_bijection_and_bytes():
+            es = state.expert_slot.tolist()
+            er = expert_row.tolist()
+            se = state.slot_expert.tolist()
+            self.assertEqual(se, ref.slot_expert)
+            seen_rows = set()
+            for e in range(E):
+                if es[e] >= 0:
+                    self.assertEqual(er[e], -1)
+                    self.assertEqual(se[es[e]], e)
+                else:
+                    self.assertGreaterEqual(er[e], 0)
+                    self.assertLess(er[e], E - K)
+                    seen_rows.add(er[e])
+            self.assertEqual(len(seen_rows), E - K)
+            torch.cuda.synchronize()
+            for name, ref_t in full.items():
+                for e in range(E):
+                    if es[e] >= 0:
+                        self.assertTrue(torch.equal(gpus[name][es[e]].cpu(), ref_t[e]))
+                    else:
+                        self.assertTrue(torch.equal(store.host[name][er[e]], ref_t[e]))
+
+        # 1. 150 eager steps on GPU
+        for step_idx in range(150):
+            t_len = int(torch.randint(1, K + 1, (1,), generator=gen))
+            topk = _random_topk(gen, t_len, num_experts=E).cuda()
+            weights = torch.rand(t_len, generator=gen).cuda()
+            ref.decide(topk.cpu().tolist())
+            run_ids = torch.empty_like(topk)
+            run_w = torch.empty_like(weights)
+            paged_experts_decide_exclusive(
+                topk,
+                weights,
+                state.step,
+                state.slot_expert,
+                state.expert_slot,
+                expert_row,
+                state.slot_lastuse,
+                state.src,
+                state.dst,
+                state.count,
+                run_ids,
+                run_w,
+            )
+            paged_experts_swap(*args, state.src, state.dst, state.count, blocks=64)
+            if step_idx in (0, 1, 10, 50, 149):
+                _check_bijection_and_bytes()
+
+        # 2. CUDA graph capture & 50 replays
+        buf_topk = torch.zeros(K, dtype=torch.int32, device="cuda")
+        buf_w = torch.ones(K, dtype=torch.float32, device="cuda")
+        buf_run_ids = torch.empty_like(buf_topk)
+        buf_run_w = torch.empty_like(buf_w)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            paged_experts_decide_exclusive(
+                buf_topk,
+                buf_w,
+                state.step,
+                state.slot_expert,
+                state.expert_slot,
+                expert_row,
+                state.slot_lastuse,
+                state.src,
+                state.dst,
+                state.count,
+                buf_run_ids,
+                buf_run_w,
+            )
+            paged_experts_swap(*args, state.src, state.dst, state.count, blocks=64)
+
+        for _ in range(50):
+            topk_cpu = _random_topk(gen, K, num_experts=E)
+            ref.decide(topk_cpu.tolist())
+            buf_topk.copy_(topk_cpu)
+            g.replay()
+        _check_bijection_and_bytes()
 
     def test_store_pins_its_exact_size_and_the_gather_reads_it(self):
         """The host store pins exactly its size (torch's pinned allocator rounds up to a power

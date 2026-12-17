@@ -2019,6 +2019,186 @@ class TestPPAndFlashInferMxfp4(CustomTestCase):
         m_marlin.contract = MARLIN
         self.assertFalse(m_marlin.fuse_routed_scaling_factor_in_topk)
 
+    def test_exclusive_fixed_k_matches_unpaged_and_shrinks_host_store(self):
+        """With SGLANG_PAGED_EXPERTS_EXCLUSIVE=1 and fixed K < E, the host store holds only
+        E - K experts, never duplicates resident slots, and matches unpaged outputs across
+        single-wave, multi-wave, and padded steps (both non-repacking and repacking)."""
+        from sglang.srt.layers.moe.paged_experts import store as pe_store
+        from sglang.srt.layers.moe.paged_experts.store import ExclusiveHostExpertStore
+
+        with (
+            patch.dict(os.environ, {"SGLANG_PAGED_EXPERTS_EXCLUSIVE": "1"}),
+            patch.object(
+                pe_store,
+                "pinned_host",
+                side_effect=lambda shape, dtype: torch.empty(shape, dtype=dtype),
+            ),
+        ):
+            for contract in CONTRACTS:
+                for num_tokens, padded in ((1, False), (2, False), (64, False), (3, True)):
+                    with self.subTest(
+                        contract=type(contract).__name__,
+                        num_tokens=num_tokens,
+                        padded=padded,
+                    ):
+                        method, layer, full = _paged_layer(
+                            contract, extra_params=("w2_weight_bias",)
+                        )
+                        self.assertIsInstance(method.store, ExclusiveHostExpertStore)
+                        self.assertTrue(method.store.is_exclusive)
+                        for host in method.store.host.values():
+                            self.assertEqual(host.shape[0], E - K)
+                        for _ in range(10):
+                            d = _step(num_tokens, padded=padded)
+                            out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                            torch.testing.assert_close(out, _reference(full, d))
+                            # Verify exact bijection and bit-exact weights across GPU + Host
+                            er = method.store.expert_row
+                            res = method.policy.resident
+                            self.assertEqual(len(res), K)
+                            self.assertEqual(
+                                {er[e] for e in range(E) if e not in res},
+                                set(range(E - K)),
+                            )
+                            for name, host in method.store.host.items():
+                                ref_t = getattr(full, name)
+                                for e in range(E):
+                                    if e in res:
+                                        self.assertEqual(er[e], -1)
+                                        torch.testing.assert_close(
+                                            getattr(layer, name)[res[e]], ref_t[e]
+                                        )
+                                    else:
+                                        torch.testing.assert_close(host[er[e]], ref_t[e])
+
+    def test_exclusive_auto_size_stages_unpinned_and_shrinks_at_materialize(self):
+        """With SGLANG_PAGED_EXPERTS_EXCLUSIVE=1 and auto_size=True, load_model stages
+        unpinned E-row tensors and materialize() shrinks to an E - K ExclusiveHostExpertStore."""
+        from sglang.srt.layers.moe.paged_experts import store as pe_store
+        from sglang.srt.layers.moe.paged_experts.store import ExclusiveHostExpertStore
+
+        with (
+            patch.dict(os.environ, {"SGLANG_PAGED_EXPERTS_EXCLUSIVE": "1"}),
+            patch.object(
+                pe_store,
+                "pinned_host",
+                side_effect=lambda shape, dtype: torch.empty(shape, dtype=dtype),
+            ),
+        ):
+            method, layer, full = _paged_layer(num_resident=TOP_K, auto_size=True)
+            self.assertFalse(method.store.is_exclusive)
+            self.assertFalse(method.store._pin)
+            self.assertEqual(method.store.host["w13_weight"].shape[0], E)
+
+            method.release_slots(layer)
+            final_k = K
+            nbytes = sum(
+                final_k * h[0].numel() * h.element_size() + 256
+                for h in method.store.host.values()
+            )
+            slab = torch.empty(nbytes, dtype=torch.uint8)
+            with (
+                patch(
+                    _METHOD + "runner_config",
+                    side_effect=lambda config, num_slots: config,
+                ),
+                patch(_METHOD + "runner_of", return_value=_LinearMoE.runner),
+            ):
+                method.materialize(layer, final_k, slab, 0)
+
+            self.assertIsInstance(method.store, ExclusiveHostExpertStore)
+            self.assertTrue(method.store.is_exclusive)
+            self.assertTrue(method.store._pin)
+            self.assertEqual(method.store.host["w13_weight"].shape[0], E - final_k)
+
+            for num_tokens in (1, 8, 64):
+                d = _step(num_tokens)
+                out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                torch.testing.assert_close(out, _reference(full, d))
+
+    def test_exclusive_repacking_format_direct_build(self):
+        """Fixed-K exclusive build_exclusive_store works for repacking formats (runs host
+        chunks first, verifies no cross-expert mixing, leaves 0..K-1 on the layer)."""
+        from sglang.srt.layers.moe.paged_experts import store as pe_store
+        from sglang.srt.layers.moe.paged_experts.store import ExclusiveHostExpertStore
+
+        class _RepackContract(MarlinContract):
+            repacks = True
+
+        class _RepackMoE(_LinearMoE):
+            def process_weights_after_loading(self, layer):
+                for name in ("w13_weight", "w2_weight"):
+                    p = getattr(layer, name)
+                    p.data.mul_(2.0)
+
+        torch.manual_seed(7)
+        full = {name: torch.randn(E, H, H) for name in ("w13_weight", "w2_weight")}
+        expected = {name: t * 2.0 for name, t in full.items()}
+        with (
+            patch.dict(os.environ, {"SGLANG_PAGED_EXPERTS_EXCLUSIVE": "1"}),
+            patch.object(
+                pe_store,
+                "pinned_host",
+                side_effect=lambda shape, dtype: torch.empty(shape, dtype=dtype),
+            ),
+        ):
+            base = _RepackMoE()
+            method = PagedExpertsMoEMethod(
+                base_method=base,
+                expert_format=UnquantizedFormat(),
+                num_experts=E,
+                num_resident=K,
+                auto_size=False,
+            )
+            layer = torch.nn.Module()
+            layer.weight_load_method = None
+            layer.top_k = TOP_K
+            layer.quant_method = method
+            _create(method, layer, _RepackContract())
+            for name, t in full.items():
+                method.loads.table[name].copy_(t)
+            _load(method, layer)
+            self.assertIsInstance(method.store, ExclusiveHostExpertStore)
+            for name in ("w13_weight", "w2_weight"):
+                self.assertEqual(method.store.host[name].shape[0], E - K)
+                torch.testing.assert_close(getattr(layer, name).data, expected[name][:K])
+                torch.testing.assert_close(method.store.host[name], expected[name][K:])
+            for num_tokens in (1, 16):
+                d = _step(num_tokens)
+                out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                torch.testing.assert_close(out, _reference(SimpleNamespace(**expected), d))
+
+    def test_exclusive_device_residency_round_trip(self):
+        """DeviceResidency(exclusive=True) round-trips slot_expert, expert_slot, and
+        expert_row through LRUPolicy in one load_into / store_from pair."""
+        state = DeviceResidency(num_experts=E, num_slots=K, device="cpu", exclusive=True)
+        self.assertIsNotNone(state.expert_row)
+        self.assertEqual(
+            state.expert_row.tolist(), [-1] * K + list(range(E - K))
+        )
+        policy = LRUPolicy(K)
+        erow_cpu = [-1] * E
+        counts = torch.arange(E + 1, dtype=torch.int32)
+        got_counts = state.load_into(policy, counts, expert_row_out=erow_cpu)
+        self.assertEqual(got_counts, counts.tolist())
+        self.assertEqual(erow_cpu, [-1] * K + list(range(E - K)))
+
+        # Simulate a wave eviction on CPU and round-trip back to DeviceResidency
+        wave = policy.place([K, K + 1])
+        self.assertEqual(len(wave.loads), 2)
+        self.assertEqual(len(wave.evicted), 2)
+        for (new_e, _), old_e in zip(wave.loads, wave.evicted):
+            r = erow_cpu[new_e]
+            erow_cpu[new_e] = -1
+            erow_cpu[old_e] = r
+        state.store_from(policy, expert_row=erow_cpu)
+
+        erow_check = [999] * E
+        policy2 = LRUPolicy(K)
+        state.load_into(policy2, counts, expert_row_out=erow_check)
+        self.assertEqual(erow_check, erow_cpu)
+        self.assertEqual(list(policy2.resident.items()), list(policy.resident.items()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -165,6 +165,142 @@ __global__ void paged_experts_decide_kernel(
     slot_lastuse[i] = s_lastuse[i];
 }
 
+// Exclusive-mode decide: same LRU eviction policy as paged_experts_decide_kernel, but every
+// expert lives in EITHER a GPU slot (expert_slot[e] >= 0, expert_row[e] == -1) OR an exclusive
+// pinned host row (expert_slot[e] == -1, expert_row[e] in [0, E - K)). On each miss, the incoming
+// expert e and evicted victim old trade places: old moves to e's host row, e moves to victim's
+// GPU slot, and (host_rows[n], dst[n]) records the bidirectional swap pair. Because every resident
+// expert needed by this step is stamped with `now` before the victim search, no evicted expert is
+// needed later in the same step; thus all host_rows[0..n-1] and dst[0..n-1] are pairwise disjoint.
+__global__ void paged_experts_decide_exclusive_kernel(
+    const int32_t* topk,   // [T] routed expert ids of the step (negative: padding)
+    const float* weights,  // [T] their router weights
+    int T,
+    int E,
+    int K,
+    int32_t* step,          // [1] step counter, advanced on the device so replays age the LRU
+    int32_t* slot_expert,   // [K] expert in each slot (-1: empty)
+    int32_t* expert_slot,   // [E] slot of each expert (-1: not resident on GPU)
+    int32_t* expert_row,    // [E] host row of each non-resident expert (-1: resident on GPU)
+    int32_t* slot_lastuse,  // [K] step each slot was last used
+    int32_t* host_rows,     // [K] out: host rows to swap with dst
+    int32_t* dst,           // [K] out: GPU slots to swap with host_rows
+    int32_t* count,         // [1] out: number of swaps
+    int32_t* run_ids,       // [T] out: slot of each entry (0 for padding)
+    float* run_w) {         // [T] out: weight of each entry (0 for padding)
+  extern __shared__ int s_state[];
+  int32_t* s_expert_slot = s_state;                        // [E]
+  int32_t* s_expert_row = s_state + E;                     // [E]
+  int32_t* s_slot_expert = s_state + 2 * E;                // [K]
+  int32_t* s_lastuse = s_state + 2 * E + K;                // [K]
+  int32_t* s_topk = s_state + 2 * E + 2 * K;               // [T]
+  int32_t* s_miss = s_state + 2 * E + 2 * K + T;           // [T]
+  int32_t* s_now = s_state + 2 * E + 2 * K + 2 * T;        // [1]
+  int32_t* s_count = s_state + 2 * E + 2 * K + 2 * T + 1;  // [1]
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+
+  for (int i = tid; i < K; i += blockDim.x) {
+    s_slot_expert[i] = slot_expert[i];
+    s_lastuse[i] = slot_lastuse[i];
+  }
+  for (int i = tid; i < E; i += blockDim.x) {
+    s_expert_slot[i] = expert_slot[i];
+    s_expert_row[i] = expert_row[i];
+  }
+  for (int i = tid; i < T; i += blockDim.x)
+    s_topk[i] = topk[i];
+  __syncthreads();
+
+  if (tid == 0) *s_now = ++(*step);
+  __syncthreads();
+  const int now = *s_now;
+  for (int i = tid; i < T; i += blockDim.x) {
+    const int e = s_topk[i];
+    if (e < 0 || e >= E) continue;
+    const int s = s_expert_slot[e];
+    if (s >= 0) s_lastuse[s] = now;
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    int nmiss = 0;
+    for (int base = 0; base < T; base += 32) {
+      const int i = base + lane;
+      const int e = (i < T) ? s_topk[i] : -1;
+      const bool miss = (e >= 0 && e < E && s_expert_slot[e] < 0);
+      const unsigned bits = __ballot_sync(0xffffffff, miss);
+      if (miss) s_miss[nmiss + __popc(bits & ((1u << lane) - 1u))] = i;
+      nmiss += __popc(bits);
+    }
+    __syncwarp();
+
+    int n = 0;
+    for (int j = 0; j < nmiss; ++j) {
+      const int e = s_topk[s_miss[j]];
+      if (e < 0 || e >= E || s_expert_slot[e] >= 0) continue;
+      int oldest = INT_MAX, victim = K;
+      for (int s = lane; s < K; s += 32) {
+        const int lastuse = s_lastuse[s];
+        if (lastuse != now && lastuse < oldest) {
+          oldest = lastuse;
+          victim = s;
+        }
+      }
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const int other_oldest = __shfl_down_sync(0xffffffff, oldest, offset);
+        const int other_victim = __shfl_down_sync(0xffffffff, victim, offset);
+        if (other_oldest < oldest || (other_oldest == oldest && other_victim < victim)) {
+          oldest = other_oldest;
+          victim = other_victim;
+        }
+      }
+      victim = __shfl_sync(0xffffffff, victim, 0);
+      if (victim == K) continue;
+      if (lane == 0) {
+        const int old = s_slot_expert[victim];
+        const int row = s_expert_row[e];
+        if (old >= 0) {
+          s_expert_slot[old] = -1;
+          s_expert_row[old] = row;
+        }
+        s_slot_expert[victim] = e;
+        s_expert_slot[e] = victim;
+        s_expert_row[e] = -1;
+        s_lastuse[victim] = now;
+        host_rows[n] = row;
+        dst[n] = victim;
+      }
+      ++n;
+      __syncwarp();
+    }
+    if (lane == 0) {
+      *count = n;
+      *s_count = n;
+    }
+  }
+  __syncthreads();
+  const int n = *s_count;
+  for (int i = tid; i < T; i += blockDim.x) {
+    const int e = s_topk[i];
+    const int s = (e < 0 || e >= E) ? -1 : s_expert_slot[e];
+    run_ids[i] = s >= 0 ? s : 0;
+    run_w[i] = s >= 0 ? weights[i] : 0.f;
+  }
+  __syncthreads();
+  if (n > 0) {
+    for (int i = tid; i < K; i += blockDim.x)
+      slot_expert[i] = s_slot_expert[i];
+    for (int i = tid; i < E; i += blockDim.x) {
+      expert_slot[i] = s_expert_slot[i];
+      expert_row[i] = s_expert_row[i];
+    }
+  }
+  for (int i = tid; i < K; i += blockDim.x)
+    slot_lastuse[i] = s_lastuse[i];
+}
+
 // Pre-copy: one block, one thread per expert (E <= 1024), on a side stream after this layer's
 // gather. ``logits`` [E] (bf16): the next layer's softmax router on this layer's input. Its top_k + 1
 // best (selection as the router's top-k, ties to the lower id), each one's margin in softmax
@@ -364,6 +500,37 @@ __global__ void paged_experts_gather_kernel(
   });
 }
 
+// Full-duplex in-place swap between exclusive pinned host rows and GPU slots for every paged
+// tensor of a layer in one launch. Pairwise disjoint host_rows[0..n-1] and dst[0..n-1] ensure
+// zero aliasing and zero temporary buffers.
+__global__ void paged_experts_swap_kernel(
+    const int64_t* hosts,      // [P] UVA device pointer of each paged tensor's exclusive host store
+    const int64_t* gpus,       // [P] each paged tensor's K-slot GPU table
+    const int64_t* row_bytes,  // [P] bytes per expert of each tensor, even
+    int P,
+    const int32_t* host_rows,  // [N] pairwise-distinct host row indices
+    const int32_t* dst,        // [N] pairwise-distinct GPU slot indices
+    const int32_t* count) {    // [1] number of pairs to swap
+  const int n = *count;
+  if (n == 0) return;  // most decode steps swap nothing
+  const long stride = grid_stride();
+  for_each_tensor(hosts, gpus, row_bytes, P, [&](auto* host, auto* gpu, long row) {
+    const long total = static_cast<long>(n) * row;
+    for (long j = grid_tid(); j < total; j += stride) {
+      const long i = j / row, off = j % row;
+      const int r = host_rows[i];
+      if (r < 0) continue;
+      const int s = dst[i];
+      auto* h_ptr = host + static_cast<long>(r) * row + off;
+      auto* g_ptr = gpu + static_cast<long>(s) * row + off;
+      const auto h_val = *h_ptr;
+      const auto g_val = *g_ptr;
+      *g_ptr = h_val;
+      *h_ptr = g_val;
+    }
+  });
+}
+
 // Copies host row ``rows[i]`` into GPU slot ``slots[i]`` element by element, one way: the row
 // keeps its expert and nothing is written back (inclusive host rows). Rows below zero are skipped.
 __global__ void paged_experts_rows_to_slots_kernel(
@@ -559,6 +726,65 @@ void paged_experts_decide(
       static_cast<float*>(run_w.data_ptr()));
 }
 
+void paged_experts_decide_exclusive(
+    tvm::ffi::TensorView topk,
+    tvm::ffi::TensorView weights,
+    tvm::ffi::TensorView step,
+    tvm::ffi::TensorView slot_expert,
+    tvm::ffi::TensorView expert_slot,
+    tvm::ffi::TensorView expert_row,
+    tvm::ffi::TensorView slot_lastuse,
+    tvm::ffi::TensorView host_rows,
+    tvm::ffi::TensorView dst,
+    tvm::ffi::TensorView count,
+    tvm::ffi::TensorView run_ids,
+    tvm::ffi::TensorView run_w) {
+  using namespace sglang::host;
+  using sglang::kDLGPU;
+
+  SymbolicSize E = {"num_experts"}, K = {"num_slots"}, T = {"num_entries"}, One = {"one"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+  TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_slot).verify(expert_row);
+  TensorMatcher({K})
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(slot_expert)
+      .verify(slot_lastuse)
+      .verify(host_rows)
+      .verify(dst);
+  TensorMatcher({T}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(topk).verify(run_ids);
+  TensorMatcher({T}).with_dtype<float>().with_device<kDLGPU>(device_).verify(weights).verify(run_w);
+  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(step).verify(count);
+  RuntimeCheck(
+      T.unwrap() <= K.unwrap(), "paged_experts_decide_exclusive needs at most K routed entries, got ", T.unwrap());
+
+  const int smem_bytes = static_cast<int>((2 * E.unwrap() + 2 * K.unwrap() + 2 * T.unwrap() + 2) * sizeof(int32_t));
+#ifndef USE_ROCM
+  if (smem_bytes > 48 * 1024) {
+    runtime::set_max_dynamic_smem_per_device<paged_experts_decide_exclusive_kernel>(
+        device_.unwrap(), runtime::get_max_smem_per_block(device_.unwrap().device_id));
+  }
+#endif
+  LaunchKernel(1, kDecideThreads, device_.unwrap(), smem_bytes)(
+      paged_experts_decide_exclusive_kernel,
+      static_cast<const int32_t*>(topk.data_ptr()),
+      static_cast<const float*>(weights.data_ptr()),
+      static_cast<int>(T.unwrap()),
+      static_cast<int>(E.unwrap()),
+      static_cast<int>(K.unwrap()),
+      static_cast<int32_t*>(step.data_ptr()),
+      static_cast<int32_t*>(slot_expert.data_ptr()),
+      static_cast<int32_t*>(expert_slot.data_ptr()),
+      static_cast<int32_t*>(expert_row.data_ptr()),
+      static_cast<int32_t*>(slot_lastuse.data_ptr()),
+      static_cast<int32_t*>(host_rows.data_ptr()),
+      static_cast<int32_t*>(dst.data_ptr()),
+      static_cast<int32_t*>(count.data_ptr()),
+      static_cast<int32_t*>(run_ids.data_ptr()),
+      static_cast<float*>(run_w.data_ptr()));
+}
+
 void paged_experts_gather(
     tvm::ffi::TensorView hosts,
     tvm::ffi::TensorView gpus,
@@ -589,6 +815,36 @@ void paged_experts_gather(
       static_cast<const int64_t*>(row_bytes.data_ptr()),
       static_cast<int>(P.unwrap()),
       static_cast<const int32_t*>(src.data_ptr()),
+      static_cast<const int32_t*>(dst.data_ptr()),
+      static_cast<const int32_t*>(count.data_ptr()));
+}
+
+void paged_experts_swap(
+    tvm::ffi::TensorView hosts,
+    tvm::ffi::TensorView gpus,
+    tvm::ffi::TensorView row_bytes,
+    tvm::ffi::TensorView host_rows,
+    tvm::ffi::TensorView dst,
+    tvm::ffi::TensorView count,
+    int64_t blocks) {
+  using namespace sglang::host;
+  using sglang::kDLGPU;
+
+  SymbolicSize P = {"num_tensors"}, N = {"num_pairs"}, One = {"one"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+  TensorMatcher({P}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(hosts).verify(gpus).verify(row_bytes);
+  TensorMatcher({N}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(host_rows).verify(dst);
+  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count);
+  RuntimeCheck(blocks >= 1 && blocks <= 4096, "paged_experts_swap: blocks out of range: ", blocks);
+
+  LaunchKernel(static_cast<int>(blocks), 256, device_.unwrap())(
+      paged_experts_swap_kernel,
+      static_cast<const int64_t*>(hosts.data_ptr()),
+      static_cast<const int64_t*>(gpus.data_ptr()),
+      static_cast<const int64_t*>(row_bytes.data_ptr()),
+      static_cast<int>(P.unwrap()),
+      static_cast<const int32_t*>(host_rows.data_ptr()),
       static_cast<const int32_t*>(dst.data_ptr()),
       static_cast<const int32_t*>(count.data_ptr()));
 }

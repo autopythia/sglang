@@ -754,13 +754,15 @@ def _copy(copies) -> None:
 # -- filling a layer's store ----------------------------------------------------------------
 
 
-def fill_store(step, cache: Optional[ExpertCache], width: int) -> HostExpertStore:
+def fill_store(
+    step, cache: Optional[ExpertCache], width: int, *, pin: bool = True
+) -> HostExpertStore:
     """The serving store of a layer whose loads ``step`` (a ``formats.PostLoad``) turns into
     paged rows: read from ``cache`` once the checked groups (``width`` wide: the router's
     top-k) give its bytes, else built from every expert, K at a time, and kept in ``cache``
     for later starts."""
     if cache is None:
-        return build_store(step)
+        return build_store(step, pin=pin)
     if not _directory:
         _directory.append(os.path.dirname(cache.path))
     loads = step.loads
@@ -774,7 +776,7 @@ def fill_store(step, cache: Optional[ExpertCache], width: int) -> HostExpertStor
     restored = ran_check = False
     try:
         first = step.run(groups[0])  # also gives the paged layout
-        store = HostExpertStore(step.rows_like, loads.num_experts)
+        store = HostExpertStore(step.rows_like, loads.num_experts, pin=pin)
         if cache.read(store.host):
             ran_check = True
             # Compared on the host: a repacking step's rows are views of the layer's whole
@@ -799,7 +801,7 @@ def fill_store(step, cache: Optional[ExpertCache], width: int) -> HostExpertStor
         for name, rows in first.items():
             store.host[name][: len(groups[0])].copy_(rows)
     first = rows = None  # its K-slot table must not stay alive next to the build's
-    store = build_store(step, store, first_done=reuse)
+    store = build_store(step, store, first_done=reuse, pin=pin)
     cache.save(store.host)
     return store
 

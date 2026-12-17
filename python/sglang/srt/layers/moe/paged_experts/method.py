@@ -26,6 +26,7 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     FORMATS,
     ExpertFormat,
     PostLoad,
+    build_exclusive_store,
     expert_params,
     format_for,
 )
@@ -36,7 +37,12 @@ from sglang.srt.layers.moe.paged_experts.runners import (
     runner_config,
     runner_of,
 )
-from sglang.srt.layers.moe.paged_experts.store import ExpertLoads, accelerator_type
+from sglang.srt.layers.moe.paged_experts.store import (
+    ExclusiveHostExpertStore,
+    ExpertLoads,
+    accelerator_type,
+    exclusive_enabled,
+)
 from sglang.srt.layers.moe.topk import TopKOutputChecker
 from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
@@ -125,6 +131,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.routed_scaling_factor = 1.0
         self._fully_resident = False
         self._keep_host_store = keep_host_store
+        self._exclusive_requested = exclusive_enabled() and not keep_host_store
 
     @property
     def fuse_routed_scaling_factor_in_topk(self) -> bool:
@@ -325,9 +332,24 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.store = TieredExpertStore(
                 step.rows_like, self.num_experts, self.host_rows, cache
             )
+        elif (
+            not self.auto_size
+            and self._exclusive_requested
+            and cache is None
+            and self.num_resident < self.num_experts
+        ):
+            # Fixed K with exclusive mode: populate the E - K pinned host rows directly
+            # and leave experts 0..K-1 on the GPU layer without staging all E experts on host.
+            self.store = build_exclusive_store(step, self.num_resident, pin=True)
         else:
             width = _router_top_k(layer)
-            self.store = fill_store(step, cache, width)
+            # In auto_size + exclusive mode, stage the temporary E-row store in unpinned
+            # host RAM during load_model(), then shrink layer-by-layer to E - K pinned rows
+            # inside materialize() before FlashInfer autotune and CUDA graph capture.
+            stage_unpinned = (
+                self.auto_size and self._exclusive_requested and cache is None
+            )
+            self.store = fill_store(step, cache, width, pin=not stage_unpinned)
             step.finish(self.store)
         self.loads.drop()  # the checkpoint views the loads held
         self.loads = None
@@ -415,6 +437,19 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.device_executor = None
             self.executor = None
             return
+        if (
+            self._exclusive_requested
+            and not self.tiered
+            and not self.store.is_exclusive
+        ):
+            old_store = self.store
+            self.store = ExclusiveHostExpertStore.from_full_store(
+                old_store,
+                num_resident=self.num_resident,
+                num_experts=self.num_experts,
+                pin=True,
+            )
+            del old_store
         self._fully_resident = False
         self.policy = LRUPolicy(self.num_resident)
         self.store.bind(layer, device_planned=self.graphs)
@@ -424,6 +459,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 num_experts=self.num_experts,
                 num_slots=self.num_resident,
                 device=getattr(layer, next(iter(self.store.host))).device,
+                exclusive=self.store.is_exclusive,
             )
             self.device_executor = DeviceExecutor(
                 base_method=self.format.runner_method(self.base_method),
