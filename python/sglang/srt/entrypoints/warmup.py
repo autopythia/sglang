@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, List
 
@@ -133,6 +134,76 @@ async def voice_chat(disaggregation_mode: str, tokenizer_manager: TokenizerManag
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup("dsv41", rust_server=True)
+async def dsv41(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """Pre-compile DeepSeek-V4.1-Flash long-prefill, sparse-indexer, chunked-prefill,
+    cached-continuation, and sampled decode/DSpark JIT kernels before /health is up.
+
+    The built-in general warmup only sends a tiny (~7-193 token) greedy prompt, which
+    misses chunked prefill (M=8192 > _SM120_INDEXER_M_CHUNK=4096), EagerExecutor
+    multi-wave MoE prefill, c128 compression, candidate-block radix top-k (> 32768
+    tokens), cached-prefix extend, and sampled (T=1.0) decode/verify paths — causing a
+    1-2 minute JIT stall on the first real long request.
+    """
+    model_cfg = getattr(tokenizer_manager, "model_config", None)
+    ctx_len = int(getattr(model_cfg, "context_length", 0) or 131072)
+    vocab_size = int(getattr(model_cfg, "vocab_size", 0) or 65536)
+    hi = max(256, min(vocab_size - 100, 65536))
+    lo = min(100, hi - 1)
+    # > 32768 (= 2048 candidate blocks * 16) and > 4 chunks of 8192 so sparse prefill,
+    # _radix_select_candidate_ids, c128 compression, and multi-chunk EagerExecutor all run.
+    warm_len = min(36864, max(512, ctx_len - 1024))
+    cont_len = min(512, max(64, ctx_len - warm_len - 32))
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        dp_ranks = max(1, int(getattr(get_parallel(), "num_dp_ranks", 1) or 1))
+    except Exception:
+        dp_ranks = 1
+
+    async def _run_req(input_ids: List[int]) -> None:
+        req = GenerateReqInput(
+            input_ids=input_ids,
+            sampling_params={
+                "max_new_tokens": 8,
+                "temperature": 1.0,
+                "top_p": 1.0,
+            },
+        )
+        if disaggregation_mode != "null":
+            req.bootstrap_room = 0
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        async for _ in tokenizer_manager.generate_request(req, None):
+            pass
+
+    logger.info(
+        "Running dsv41 warmup (cold=%d tok + cached continuation +%d tok, dp_ranks=%d)...",
+        warm_len,
+        cont_len,
+        dp_ranks,
+    )
+    rng = np.random.default_rng(0)
+    prefixes = [
+        rng.integers(lo, hi, size=warm_len, dtype=np.int64).tolist()
+        for _ in range(dp_ranks)
+    ]
+    # 1. Cold multi-chunk sparse prefill + sampled decode/DSpark verify
+    await asyncio.gather(*(_run_req(p) for p in prefixes))
+    # 2. Cached-prefix continuation extend + sampled decode/DSpark verify
+    conts = [
+        p + rng.integers(lo, hi, size=cont_len, dtype=np.int64).tolist()
+        for p in prefixes
+    ]
+    await asyncio.gather(*(_run_req(c) for c in conts))
+    # 3. Flush warmup tokens so the server starts with an empty KV cache
+    if hasattr(tokenizer_manager, "flush_cache"):
+        try:
+            await tokenizer_manager.flush_cache()
+        except Exception as exc:
+            logger.warning("dsv41 warmup: flush_cache failed (%s)", exc)
+    logger.info("dsv41 warmup completed.")
 
 
 @warmup("prefill_shapes", rust_server=True)
