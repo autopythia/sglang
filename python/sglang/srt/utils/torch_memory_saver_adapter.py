@@ -1,6 +1,7 @@
 import logging
 from abc import ABC
 from contextlib import contextmanager
+from typing import Set
 
 from sglang.srt.utils.device import is_xpu
 
@@ -22,6 +23,18 @@ except ImportError as e:
 logger = logging.getLogger(__name__)
 
 _warned_xpu_cuda_graph = False
+# Process-wide tags that actually entered a memory-saver region (so pause/resume of
+# optional tags like `paged_experts` is a safe no-op on non-paged models).
+_ACTIVE_REGION_TAGS: Set[str] = set()
+
+
+def _kv_cache_cpu_backup_enabled() -> bool:
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        return bool(get_exec().features.enable_kv_cache_cpu_backup)
+    except Exception:
+        return False
 
 
 class TorchMemorySaverAdapter(ABC):
@@ -91,6 +104,11 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         return torch_memory_saver.configure_subprocess()
 
     def region(self, tag: str, enable_cpu_backup: bool = False):
+        from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+
+        if tag == GPU_MEMORY_TYPE_KV_CACHE and not enable_cpu_backup:
+            enable_cpu_backup = _kv_cache_cpu_backup_enabled()
+        _ACTIVE_REGION_TAGS.add(tag)
         return _memory_saver.region(tag=tag, enable_cpu_backup=enable_cpu_backup)
 
     def cuda_graph(self, **kwargs):
@@ -118,10 +136,21 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
     def disable(self):
         return _memory_saver.disable()
 
+    def has_tag(self, tag: str) -> bool:
+        return tag in _ACTIVE_REGION_TAGS
+
     def pause(self, tag: str):
+        from sglang.srt.constants import GPU_MEMORY_TYPE_PAGED_EXPERTS
+
+        if tag == GPU_MEMORY_TYPE_PAGED_EXPERTS and tag not in _ACTIVE_REGION_TAGS:
+            return
         return _memory_saver.pause(tag=tag)
 
     def resume(self, tag: str):
+        from sglang.srt.constants import GPU_MEMORY_TYPE_PAGED_EXPERTS
+
+        if tag == GPU_MEMORY_TYPE_PAGED_EXPERTS and tag not in _ACTIVE_REGION_TAGS:
+            return
         return _memory_saver.resume(tag=tag)
 
     @property
@@ -145,6 +174,9 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
     @contextmanager
     def disable(self):
         yield
+
+    def has_tag(self, tag: str) -> bool:
+        return False
 
     def pause(self, tag: str):
         pass

@@ -188,6 +188,7 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
     SendWeightsToRemoteInstanceReqInput,
+    SleepReqInput,
     SeparateReasoningReqInput,
     SetInternalStateReq,
     ShutdownReq,
@@ -199,6 +200,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
+    WakeUpReqInput,
 )
 from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
@@ -1661,6 +1663,46 @@ async def resume_memory_occupation(
     """Resume GPU memory occupation."""
     try:
         await _global_state.tokenizer_manager.resume_memory_occupation(obj, request)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+@app.post("/sleep")
+async def sleep_endpoint(
+    obj: Annotated[Optional[SleepReqInput], Body()] = None,
+    request: Request = None,
+):
+    """Pause generation and release GPU memory occupation (mode='keep' preserves KV & active requests)."""
+    if obj is None:
+        obj = SleepReqInput()
+    try:
+        res = await _global_state.tokenizer_manager.sleep(obj, request)
+        return ORJSONResponse(content=res, status_code=200)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+@app.post("/wake_up")
+async def wake_up_endpoint(
+    obj: Annotated[Optional[WakeUpReqInput], Body()] = None,
+    request: Request = None,
+):
+    """Resume GPU memory occupation and continue generation."""
+    if obj is None:
+        obj = WakeUpReqInput()
+    try:
+        res = await _global_state.tokenizer_manager.wake_up(obj, request)
+        return ORJSONResponse(content=res, status_code=200)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+@app.get("/is_sleeping")
+async def is_sleeping_endpoint():
+    """Return whether the server is currently sleeping and its pause/tag status."""
+    try:
+        res = await _global_state.tokenizer_manager.is_sleeping()
+        return ORJSONResponse(content=res, status_code=200)
     except Exception as e:
         return _create_error_response(e)
 

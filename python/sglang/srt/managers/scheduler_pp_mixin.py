@@ -73,6 +73,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
+        ResumeMemoryOccupationReqInput,
+        ResumeMemoryOccupationReqOutput,
         RpcReqInput,
         RpcReqOutput,
     )
@@ -208,7 +210,12 @@ class SchedulerPPMixin:
     _pp_checked_allocator: Optional[ChainAllocator] = None
     _pp_capacity_digest: Optional[bytes] = None
     _pp_reqs_awaiting_verdict: Tuple[
-        Union[ReleaseMemoryOccupationReqInput, RpcReqInput], ...
+        Union[
+            ReleaseMemoryOccupationReqInput,
+            ResumeMemoryOccupationReqInput,
+            RpcReqInput,
+        ],
+        ...,
     ] = ()
 
     @DynamicGradMode()
@@ -266,9 +273,11 @@ class SchedulerPPMixin:
                 self._pp_check_capacity_digest()
                 _t1 = time.perf_counter() if _pp_timing else 0.0
                 if not self.pp_group.is_last_rank:
-                    self._pp_commit_comm_work(self.send_req_work)
-                    with torch.profiler.record_function("send_reqs_to_next_stage"):
-                        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                    if not getattr(self, "_pp_reqs_sent_early", False):
+                        self._pp_commit_comm_work(self.send_req_work)
+                        with torch.profiler.record_function("send_reqs_to_next_stage"):
+                            self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                    self._pp_reqs_sent_early = False
                     self._pp_send_capacity_digest()
                 _t2 = time.perf_counter() if _pp_timing else 0.0
                 with torch.profiler.record_function("get_next_batch_to_run"):
@@ -929,9 +938,40 @@ class SchedulerPPMixin:
     def _pp_ingest_requests(self: Scheduler) -> List:
         """Hold a pause, and the inputs after it, until no micro-batch is
         unprocessed."""
+        from sglang.srt.managers.io_struct import (
+            ReleaseMemoryOccupationReqInput,
+            ResumeMemoryOccupationReqInput,
+        )
+
         has_unprocessed_mb = any(mb is not None for mb in self.mbs)
-        received = self.ingest_requests(stop_at_pause=has_unprocessed_mb)
+        self._pp_reqs_sent_early = False
+
+        def _maybe_relay_early(raw_received: List) -> None:
+            # Relay sleep/wake control requests to downstream PP stages BEFORE
+            # running heavy local backup/restore so all PP ranks execute in parallel.
+            if (
+                not self.pp_group.is_last_rank
+                and raw_received
+                and any(
+                    isinstance(
+                        r,
+                        (ReleaseMemoryOccupationReqInput, ResumeMemoryOccupationReqInput),
+                    )
+                    for r in raw_received
+                )
+            ):
+                self._pp_commit_comm_work(self.send_req_work)
+                self.send_req_work = self._pp_send_reqs_to_next_stage(raw_received)
+                self._pp_reqs_sent_early = True
+
+        received = self.ingest_requests(
+            stop_at_pause=has_unprocessed_mb, on_received=_maybe_relay_early
+        )
         if self.pp_group.is_first_rank:
+            if self._pp_reqs_sent_early:
+                self._pp_flush_probe = False
+                self._pp_checkpoint_step = None
+                return received
             self._pp_flush_probe = self.flush_wrapper.prepare_pp_probe(
                 self._pp_vote_on_flush_probe
             )
@@ -1290,8 +1330,16 @@ class SchedulerPPMixin:
 
     def _pp_pass_verdict(
         self: Scheduler,
-        output: Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput],
-        recv_req: Union[ReleaseMemoryOccupationReqInput, RpcReqInput],
+        output: Union[
+            ReleaseMemoryOccupationReqOutput,
+            ResumeMemoryOccupationReqOutput,
+            RpcReqOutput,
+        ],
+        recv_req: Union[
+            ReleaseMemoryOccupationReqInput,
+            ResumeMemoryOccupationReqInput,
+            RpcReqInput,
+        ],
     ) -> None:
         """Fold this stage's verdict into the earlier stages' and send it on."""
         if self.pp_group.is_first_rank:

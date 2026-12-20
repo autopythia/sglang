@@ -24,6 +24,7 @@ from sglang.srt.constants import (
     GPU_MEMORY_ALL_TYPES,
     GPU_MEMORY_TYPE_CUDA_GRAPH,
     GPU_MEMORY_TYPE_KV_CACHE,
+    GPU_MEMORY_TYPE_PAGED_EXPERTS,
     GPU_MEMORY_TYPE_WEIGHTS,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -139,6 +140,7 @@ class SchedulerWeightUpdaterManager:
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
+    _kv_cache_preserved: bool = False
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
@@ -510,16 +512,49 @@ class SchedulerWeightUpdaterManager:
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
-        idle = self.is_fully_idle(
-            ignore_waiting=scheduler is not None and scheduler.pause_state.paused
-        )
-        # A rank refusing alone would leave its peers in the barriers below.
-        if not all(control_request_all_gather_object(idle)):
+        keep_kv_cache = bool(getattr(recv_req, "keep_kv_cache", False))
+        if keep_kv_cache:
+            from sglang.srt.runtime_context import get_exec
+
+            kv_backup_ok = bool(get_exec().features.enable_kv_cache_cpu_backup)
+            if not all(control_request_all_gather_object(kv_backup_ok)):
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False,
+                    message="keep_kv_cache=True requires launching the server with "
+                    "--enable-kv-cache-cpu-backup.",
+                )
+            quiescent = scheduler is not None and scheduler.pause_state.paused
+            if quiescent and get_parallel().pp_size > 1:
+                quiescent = all(mb is None for mb in scheduler.mbs) and (
+                    len(scheduler.last_rank_comm_queue) == 0
+                )
+            if not all(control_request_all_gather_object(quiescent)):
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False,
+                    message="Memory was not released with keep_kv_cache=True because "
+                    "generation is not paused in_place or microbatches are still in flight.",
+                )
+            if scheduler is not None:
+                scheduler.wait_for_launched_forward()
+            torch.get_device_module().synchronize()
+        else:
+            idle = self.is_fully_idle(
+                ignore_waiting=scheduler is not None and scheduler.pause_state.paused
+            )
+            # A rank refusing alone would leave its peers in the barriers below.
+            if not all(control_request_all_gather_object(idle)):
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False,
+                    message="Memory was not released because requests are still "
+                    "running or queued. Finish them, or pause generation in retract "
+                    "mode, then retry.",
+                )
+
+        if not self.memory_saver_adapter.enabled:
             return ReleaseMemoryOccupationReqOutput(
                 success=False,
-                message="Memory was not released because requests are still "
-                "running or queued. Finish them, or pause generation in retract "
-                "mode, then retry.",
+                message="Memory saver is not enabled. Launch the server with "
+                "--enable-memory-saver.",
             )
 
         tags = recv_req.tags
@@ -530,37 +565,83 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
 
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            if scheduler is not None:
-                # Held requests keep no KV and wait out the release.
-                assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-            # Cannot be refused: its idle gate is the check at the top.
-            self.flush_cache()
-            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+        try:
+            if GPU_MEMORY_TYPE_WEIGHTS in tags:
+                # Evict optional Engram CPU tables BEFORE pausing GPU regions so host RAM
+                # is freed ahead of GPU->CPU weight/KV backup (prevents peak-RAM OOM).
+                from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+                    offload_engram_host_tables,
+                )
 
-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            assert_weight_cache_inactive("release_memory_occupation")
-            self.stashed_model_static_state = _export_static_state(
-                self.tp_worker.model_runner.model
-            )
+                offload_engram_host_tables(self.tp_worker.model_runner.model)
+                control_request_barrier()
+
+            if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                if not keep_kv_cache and scheduler is not None:
+                    # Held requests keep no KV and wait out the release.
+                    assert_empty(
+                        scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD}
+                    )
+                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+                        if queue is not None:
+                            queue.release_memory_occupation()
+                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+                        queue = getattr(
+                            scheduler, "disagg_prefill_bootstrap_queue", None
+                        )
+                        if queue is not None:
+                            queue.release_memory_occupation()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+                if keep_kv_cache:
+                    self._kv_cache_preserved = True
+                else:
+                    # Cannot be refused: its idle gate is the check at the top.
+                    self.flush_cache()
+                    self._kv_cache_preserved = False
+                self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+
+            if GPU_MEMORY_TYPE_PAGED_EXPERTS in tags:
+                from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+                    get_paged_experts_sleep_manager,
+                    offload_host_params_enabled,
+                )
+
+                pe_mgr = get_paged_experts_sleep_manager(
+                    self.tp_worker.model_runner.model
+                )
+                if pe_mgr is not None and pe_mgr.has_entries:
+                    pe_mgr.before_pause()
+                    if offload_host_params_enabled():
+                        pe_mgr.offload_host_stores()
+                control_request_barrier()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_PAGED_EXPERTS)
+                self.offload_tags.add(GPU_MEMORY_TYPE_PAGED_EXPERTS)
+
+            if GPU_MEMORY_TYPE_WEIGHTS in tags:
+                assert_weight_cache_inactive("release_memory_occupation")
+                self.stashed_model_static_state = {
+                    role: _export_static_state(runner.model)
+                    for role, runner in self._select_runners()
+                    if getattr(runner, "model", None) is not None
+                }
+                control_request_barrier()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+                self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
+
+            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+
+            current_platform.empty_cache()
+            torch.get_device_module().synchronize()
+        except Exception as e:
+            logger.exception("release_memory_occupation failed")
             control_request_barrier()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
-            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
+            return ReleaseMemoryOccupationReqOutput(
+                success=False, message=f"release_memory_occupation failed: {e}"
+            )
 
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
-
-        torch.get_device_module().synchronize()
         # The verdict leaves on return; every peer that received the request must have released by then.
         control_request_barrier()
 
@@ -575,42 +656,82 @@ class SchedulerWeightUpdaterManager:
         # Only released tags; each is cleared once its own resume succeeds.
         tags = self.offload_tags.intersection(tags)
 
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+        try:
+            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            assert_weight_cache_inactive("resume_memory_occupation")
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+            if GPU_MEMORY_TYPE_WEIGHTS in tags:
+                assert_weight_cache_inactive("resume_memory_occupation")
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+                control_request_barrier()
+                stashed = self.stashed_model_static_state
+                if isinstance(stashed, dict) and "buffers" not in stashed:
+                    for role, runner in self._select_runners():
+                        if role in stashed and getattr(runner, "model", None) is not None:
+                            _import_static_state(runner.model, stashed[role])
+                elif stashed is not None:
+                    _import_static_state(self.tp_worker.model_runner.model, stashed)
+                self.stashed_model_static_state = None
+                self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
+
+            if GPU_MEMORY_TYPE_PAGED_EXPERTS in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_PAGED_EXPERTS)
+                from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+                    get_paged_experts_sleep_manager,
+                )
+
+                pe_mgr = get_paged_experts_sleep_manager(
+                    self.tp_worker.model_runner.model
+                )
+                if pe_mgr is not None and pe_mgr.has_entries:
+                    pe_mgr.after_resume()
+                control_request_barrier()
+                self.offload_tags.discard(GPU_MEMORY_TYPE_PAGED_EXPERTS)
+
+            if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+                if self.memory_saver_adapter.enabled and not self._kv_cache_preserved:
+                    # CUDA graph padding uses row zero, so restore it to zero
+                    # after resuming an unbacked KV allocation.
+                    with torch.inference_mode():
+                        for _, runner in self._select_runners():
+                            runner.req_to_token_pool.req_to_token[0].zero_()
+                self._kv_cache_preserved = False
+                scheduler = self.scheduler
+                if scheduler is not None:
+                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+                        if queue is not None:
+                            queue.resume_memory_occupation()
+                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+                        queue = getattr(
+                            scheduler, "disagg_prefill_bootstrap_queue", None
+                        )
+                        if queue is not None:
+                            queue.resume_memory_occupation()
+                self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+
+            if GPU_MEMORY_TYPE_WEIGHTS in tags or GPU_MEMORY_TYPE_PAGED_EXPERTS in tags:
+                # Restore evicted host-resident params LAST, after GPU backups have
+                # returned their host RAM to the OS.
+                from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+                    restore_model_host_params,
+                )
+
+                control_request_barrier()
+                restore_model_host_params(self.tp_worker.model_runner.model)
+
+            torch.get_device_module().synchronize()
             control_request_barrier()
-            _import_static_state(
-                self.tp_worker.model_runner.model,
-                self.stashed_model_static_state,
+        except Exception as e:
+            logger.exception("resume_memory_occupation failed")
+            control_request_barrier()
+            return ResumeMemoryOccupationReqOutput(
+                success=False, message=f"resume_memory_occupation failed: {e}"
             )
-            del self.stashed_model_static_state
-            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
-            if self.memory_saver_adapter.enabled:
-                # CUDA graph padding uses row zero, so restore it to zero
-                # after resuming the unbacked KV allocation.
-                with torch.inference_mode():
-                    for _, runner in self._select_runners():
-                        runner.req_to_token_pool.req_to_token[0].zero_()
-            scheduler = self.scheduler
-            if scheduler is not None:
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
-
-        return ResumeMemoryOccupationReqOutput()
+        return ResumeMemoryOccupationReqOutput(success=True, message="Success")
 
     def check_weights(self, recv_req: CheckWeightsReqInput):
         try:
@@ -678,9 +799,11 @@ def _is_later_dp_replica() -> bool:
 
 
 def _export_static_state(model):
+    # Clone buffers onto CPU so GPU VRAM is not held while asleep.
     return dict(
         buffers=[
-            (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
+            (name, buffer.detach().to(device="cpu", copy=True))
+            for name, buffer in model.named_buffers()
         ]
     )
 
@@ -689,4 +812,5 @@ def _import_static_state(model, static_params):
     with torch.inference_mode():
         self_named_buffers = dict(model.named_buffers())
         for name, tensor in static_params["buffers"]:
-            self_named_buffers[name][...] = tensor
+            if name in self_named_buffers:
+                self_named_buffers[name].copy_(tensor)

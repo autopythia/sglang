@@ -2573,8 +2573,11 @@ class GetWeightsByNameReqOutput(BaseReq, kw_only=True):
 
 class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Optional tags to identify the memory region, which is primarily used for RL
-    # Currently we only support `weights` and `kv_cache`
+    # Supports `weights`, `kv_cache`, `paged_experts`, `cuda_graph`.
     tags: Optional[List[str]] = None
+    # When True, requires an in-place paused engine and --enable-kv-cache-cpu-backup;
+    # preserves KV cache and active/paused requests instead of flushing cache.
+    keep_kv_cache: bool = False
 
 
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
@@ -2584,12 +2587,26 @@ class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
 
 class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Optional tags to identify the memory region, which is primarily used for RL
-    # Currently we only support `weights` and `kv_cache`
+    # Supports `weights`, `kv_cache`, `paged_experts`, `cuda_graph`.
     tags: Optional[List[str]] = None
 
 
 class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
-    pass
+    success: bool = True
+    message: str = "Success"
+
+
+class SleepReqInput(BaseReq, kw_only=True):
+    """High-level sleep request: pause generation + release GPU memory occupation."""
+
+    mode: Literal["keep", "retract", "abort"] = "keep"
+    tags: Optional[List[str]] = None
+
+
+class WakeUpReqInput(BaseReq, kw_only=True):
+    """High-level wake request: resume GPU memory occupation + continue generation."""
+
+    tags: Optional[List[str]] = None
 
 
 class BeginWeightUpdateReqInput(BaseReq, kw_only=True):

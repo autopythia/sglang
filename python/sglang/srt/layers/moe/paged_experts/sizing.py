@@ -154,8 +154,10 @@ class ExpertSlotSizing:
         kv_configurator,
         pre_model_load_memory: float,
         budget_before_kv: int,
+        model=None,
     ):
         self.layers = layers  # FusedMoE layers whose paged method waits to be sized
+        self.model = model
         self.kv_configurator = kv_configurator
         self.pre_model_load_memory = pre_model_load_memory
         self.floor = kv_floor(kv_configurator.model_config.context_len)
@@ -192,6 +194,7 @@ class ExpertSlotSizing:
             kv_configurator,
             pre_model_load_memory,
             static_budget_bytes(kv_configurator, pre_model_load_memory),
+            model=model,
         )
 
     def _size_mamba_cache(self) -> Optional[int]:
@@ -286,6 +289,12 @@ class ExpertSlotSizing:
         offset = 0
         for layer, m, k in zip(self.layers, methods, ks):
             offset = m.materialize(layer, k, slab, offset)
+        if self.model is not None:
+            from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+                register_paged_experts_sleep_manager,
+            )
+
+            register_paged_experts_sleep_manager(self.model, self.layers, [slab])
         try:
             spec = get_spec()
             width = (
@@ -331,12 +340,25 @@ class ExpertSlotSizing:
             spare -= rounds * cost
 
     def _allocate(self, ks, methods) -> torch.Tensor:
-        from sglang.srt.layers.moe.paged_experts.method import _slot_table_bytes
+        import contextlib
+
+        from sglang.srt.constants import GPU_MEMORY_TYPE_PAGED_EXPERTS
+        from sglang.srt.layers.moe.paged_experts.method import (
+            _memory_saver_adapter,
+            _slot_table_bytes,
+        )
 
         nbytes = sum(_slot_table_bytes(m, k) for m, k in zip(methods, ks))
         device = getattr(self.layers[0], next(iter(methods[0].store.host))).device
+        adapter = _memory_saver_adapter()
+        region_ctx = (
+            adapter.region(GPU_MEMORY_TYPE_PAGED_EXPERTS, enable_cpu_backup=False)
+            if adapter.enabled
+            else contextlib.nullcontext()
+        )
         try:
-            return torch.empty(nbytes, dtype=torch.uint8, device=device)
+            with region_ctx:
+                return torch.empty(nbytes, dtype=torch.uint8, device=device)
         except torch.OutOfMemoryError as e:
             raise RuntimeError(
                 "Paged experts: the expert slots do not fit the memory the KV cache left; "

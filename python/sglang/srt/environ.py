@@ -2184,6 +2184,14 @@ class Envs:
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
+    # Paged-experts & host-param sleep backup policy: auto | ram | hybrid | disk | nvme_cache.
+    SGLANG_SLEEP_EXPERT_BACKUP = EnvStr("auto")
+    # Host RAM safety reserve (GiB) kept free during sleep under auto/hybrid policies.
+    SGLANG_SLEEP_RAM_RESERVE_GB = EnvFloat(64.0)
+    # Optional persistent fast-NVMe params cache dir for write-once sleep/wake backup.
+    SGLANG_SLEEP_PARAMS_CACHE_DIR = EnvStr("")
+    # Optional: when asleep with SGLANG_SLEEP_PARAMS_CACHE_DIR, also evict host params (ExclusiveHostExpertStore & Engram).
+    SGLANG_SLEEP_OFFLOAD_HOST_PARAMS = EnvBool(False)
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(

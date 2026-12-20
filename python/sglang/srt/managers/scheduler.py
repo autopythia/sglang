@@ -218,6 +218,7 @@ from sglang.srt.managers.io_struct import (
     RemoveExternalCorpusReqInput,
     RemoveExternalCorpusReqOutput,
     ResumeMemoryOccupationReqInput,
+    ResumeMemoryOccupationReqOutput,
     RpcReqInput,
     RpcReqOutput,
     ScaleElasticEPReqInput,
@@ -2629,7 +2630,11 @@ class Scheduler(
         """
         return False
 
-    def ingest_requests(self, stop_at_pause: bool = False) -> List:
+    def ingest_requests(
+        self,
+        stop_at_pause: bool = False,
+        on_received: Optional[Callable[[List], None]] = None,
+    ) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
 
         With stop_at_pause, retain the first pause and all following inputs
@@ -2656,6 +2661,8 @@ class Scheduler(
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        if on_received is not None:
+            on_received(received_reqs)
         recv_reqs = self.pause_state.take_inputs(
             received_reqs, stop_at_pause=stop_at_pause
         )
@@ -2706,7 +2713,12 @@ class Scheduler(
             output = self._rust_control_ack(recv_req)
         if output is not None:
             if get_parallel().pp_size > 1 and isinstance(
-                output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+                output,
+                (
+                    ReleaseMemoryOccupationReqOutput,
+                    ResumeMemoryOccupationReqOutput,
+                    RpcReqOutput,
+                ),
             ):
                 # Answered by the first stage once every stage has run it.
                 self._pp_pass_verdict(output, recv_req)

@@ -1114,6 +1114,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
         # Serializes checkpoint prepare and restore within this process.
         self.checkpoint_lock = asyncio.Lock()
+        # Serializes high-level /sleep and /wake_up transitions within this process.
+        self.sleep_lock = asyncio.Lock()
+        self._sleep_state: Dict[str, Any] = {
+            "is_sleeping": False,
+            "mode": None,
+            "tags": [],
+        }
         # Whether the last checkpoint reply had a rank outside RUNNING, so
         # continue_generation only asks the scheduler after a prepare.
         self.checkpoint_active = False

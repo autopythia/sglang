@@ -1722,6 +1722,12 @@ class ModelRunner:
                 expert_cache.loading_done()
         self.loader = loaded.loader
         self.model = loaded.model
+        if get_exec().moe.enable_paged_experts and not suppress_pe:
+            from sglang.srt.layers.moe.paged_experts.method import (
+                register_fixed_k_sleep_manager,
+            )
+
+            register_fixed_k_sleep_manager(self.model)
         current_platform.post_load_model(self.model)
         self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load

@@ -43,41 +43,89 @@ def exclusive_enabled() -> bool:
     )
 
 
-def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
-    """Page-locked host memory of exactly the tensor's size (torch's pinned allocator rounds
-    every allocation up to a power of two): shared memory of that size, registered with CUDA
-    in place, as multimodal_gen's layerwise offload does.
+class _PinHandle:
+    """Tracks an anonymous mmap-backed CUDA-registered host buffer so sleep mode can
+    temporarily unpin + MADV_DONTNEED its physical RAM while preserving its VA/UVA pointer."""
 
-    The registration lasts as long as the storage, so as long as any tensor or view on it.
-    When the storage is freed, the device first finishes its queued reads (page-in copies,
-    gather), then the pages are unregistered, before torch releases them. Stores live as long
-    as their model, so that sync happens only at exit or in tests.
+    __slots__ = ("mm", "ptr", "nbytes", "pinned")
+
+    def __init__(self, mm: mmap.mmap, ptr: int, nbytes: int, pinned: bool) -> None:
+        self.mm = mm
+        self.ptr = ptr
+        self.nbytes = nbytes
+        self.pinned = pinned
+
+    def unpin_and_evict(self) -> int:
+        from sglang.srt.layers.moe.paged_experts.sleep_spill import madvise_dontneed
+
+        if self.pinned:
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+            rc = int(torch.cuda.cudart().cudaHostUnregister(self.ptr))
+            if rc != 0:
+                logger.warning("Paged experts: cudaHostUnregister failed (error %d)", rc)
+            self.pinned = False
+        madvise_dontneed(self.ptr, self.nbytes)
+        return self.nbytes
+
+    def repin(self) -> None:
+        from sglang.srt.layers.moe.paged_experts.sleep_spill import madvise_hugepage
+
+        madvise_hugepage(self.ptr, self.nbytes)
+        if not self.pinned and self.nbytes > 0:
+            rc = int(torch.cuda.cudart().cudaHostRegister(self.ptr, self.nbytes, 0))
+            if rc != 0:
+                raise RuntimeError(
+                    f"Paged experts: cudaHostRegister({self.nbytes} bytes) on wake failed (error {rc})"
+                )
+            self.pinned = True
+
+
+def _finalize_pin(handle: _PinHandle) -> None:
+    if handle.pinned:
+        if torch.cuda.is_initialized():
+            torch.cuda.synchronize()
+        rc = int(torch.cuda.cudart().cudaHostUnregister(handle.ptr))
+        if rc != 0:
+            logger.warning("Paged experts: cudaHostUnregister failed (error %d)", rc)
+        handle.pinned = False
+    try:
+        handle.mm.close()
+    except Exception:
+        pass
+
+
+def _pin_until_freed(shape, dtype: torch.dtype) -> Tuple[torch.Tensor, Optional[_PinHandle]]:
+    """Page-locked host memory of exactly the tensor's size using MAP_PRIVATE | MAP_ANONYMOUS
+    mmap + MADV_HUGEPAGE + cudaHostRegister, so sleep mode can unpin and MADV_DONTNEED it
+    in place without changing its UVA virtual address.
     """
     nbytes = math.prod(shape) * dtype.itemsize
-    fd = os.memfd_create("sglang-paged-experts", os.MFD_CLOEXEC)
+    if nbytes == 0:
+        return torch.empty(shape, dtype=dtype, device="cpu"), None
+    mm = mmap.mmap(
+        -1,
+        nbytes,
+        flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+    )
     try:
-        os.ftruncate(fd, nbytes)
-        storage = torch.UntypedStorage.from_file(
-            f"/proc/self/fd/{fd}", shared=True, nbytes=nbytes
-        )
-    finally:
-        os.close(fd)
-    rc = int(torch.cuda.cudart().cudaHostRegister(storage.data_ptr(), nbytes, 0))
+        mm.madvise(mmap.MADV_HUGEPAGE)
+    except (AttributeError, OSError):
+        pass
+    raw = torch.frombuffer(mm, dtype=torch.uint8)
+    ptr = raw.data_ptr()
+    rc = int(torch.cuda.cudart().cudaHostRegister(ptr, nbytes, 0))
     if rc != 0:
+        del raw
+        mm.close()
         raise RuntimeError(
             f"Paged experts: cudaHostRegister of {nbytes} bytes failed (error {rc})"
         )
-    weakref.finalize(storage, _unregister, storage.data_ptr())
-    # On the CPU, as its storage, also under a default CUDA device (model construction).
-    return torch.empty(0, dtype=dtype, device="cpu").set_(storage, 0, tuple(shape))
-
-
-def _unregister(data_ptr: int) -> None:
-    if torch.cuda.is_initialized():
-        torch.cuda.synchronize()
-    rc = int(torch.cuda.cudart().cudaHostUnregister(data_ptr))
-    if rc != 0:
-        logger.warning("Paged experts: cudaHostUnregister failed (error %d)", rc)
+    handle = _PinHandle(mm=mm, ptr=ptr, nbytes=nbytes, pinned=True)
+    tensor = raw.view(dtype).view(tuple(shape))
+    weakref.finalize(tensor.untyped_storage(), _finalize_pin, handle)
+    return tensor, handle
 
 
 def pinned_host(shape, dtype: torch.dtype) -> torch.Tensor:
@@ -86,7 +134,8 @@ def pinned_host(shape, dtype: torch.dtype) -> torch.Tensor:
     host KV pools use for that device (``ALLOC_MEMORY_FUNCS``)."""
     device = accelerator_type()
     if device in ("cuda", "hip"):
-        return _pin_until_freed(shape, dtype)
+        tensor, _ = _pin_until_freed(shape, dtype)
+        return tensor
     from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 
     return ALLOC_MEMORY_FUNCS[device](
@@ -124,15 +173,41 @@ class HostExpertStore:
 
     def __init__(self, rows: RowsLike, num_experts: int, *, pin: bool = True):
         self._pin = pin
-        self.host: Dict[str, torch.Tensor] = {
-            name: self._alloc((num_experts, *shape), dtype)
-            for name, (shape, dtype) in rows.items()
-        }
+        self._pin_handles: Dict[str, _PinHandle] = {}
+        self.host: Dict[str, torch.Tensor] = {}
+        for name, (shape, dtype) in rows.items():
+            tensor, handle = self._alloc_with_handle((num_experts, *shape), dtype)
+            self.host[name] = tensor
+            if handle is not None:
+                self._pin_handles[name] = handle
 
     def _alloc(self, shape, dtype: torch.dtype) -> torch.Tensor:
         if not self._pin or math.prod(shape) == 0:
             return torch.empty(shape, dtype=dtype, device="cpu")
         return pinned_host(shape, dtype)
+
+    def _alloc_with_handle(
+        self, shape, dtype: torch.dtype
+    ) -> Tuple[torch.Tensor, Optional[_PinHandle]]:
+        if type(self)._alloc is not HostExpertStore._alloc:
+            return self._alloc(shape, dtype), None
+        if not self._pin or math.prod(shape) == 0:
+            return torch.empty(shape, dtype=dtype, device="cpu"), None
+        if accelerator_type() in ("cuda", "hip"):
+            return _pin_until_freed(shape, dtype)
+        return pinned_host(shape, dtype), None
+
+    def evict_host_memory(self) -> int:
+        """Unpin and release physical RAM of host expert buffers while keeping VA/UVA pointers."""
+        freed = 0
+        for handle in self._pin_handles.values():
+            freed += handle.unpin_and_evict()
+        return freed
+
+    def repin_host_memory(self) -> None:
+        """Re-pin host expert buffers after restoring their contents from NVMe cache."""
+        for handle in self._pin_handles.values():
+            handle.repin()
 
     @contextlib.contextmanager
     def host_planned(self):

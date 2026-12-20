@@ -2122,10 +2122,17 @@ class TestPPAndFlashInferMxfp4(CustomTestCase):
         from sglang.srt.layers.moe.paged_experts import store as pe_store
         from sglang.srt.layers.moe.paged_experts.store import ExclusiveHostExpertStore
 
-        class _RepackContract(MarlinContract):
+        class _RepackContract(_CompactingContract):
             repacks = True
 
         class _RepackMoE(_LinearMoE):
+            def create_weights(self, layer, num_experts, **kwargs):
+                for name in ("w13_weight", "w2_weight"):
+                    param = torch.nn.Parameter(
+                        torch.full((num_experts, H, H), 0.5), requires_grad=False
+                    )
+                    layer.register_parameter(name, param)
+
             def process_weights_after_loading(self, layer):
                 for name in ("w13_weight", "w2_weight"):
                     p = getattr(layer, name)
@@ -2153,11 +2160,16 @@ class TestPPAndFlashInferMxfp4(CustomTestCase):
             layer = torch.nn.Module()
             layer.weight_load_method = None
             layer.top_k = TOP_K
+            layer._weight_loader_impl = _copy_row
             layer.quant_method = method
-            _create(method, layer, _RepackContract())
-            for name, t in full.items():
-                method.loads.table[name].copy_(t)
-            _load(method, layer)
+            with patch(_METHOD + "runner_of", return_value=_LinearMoE.runner):
+                _create(method, layer, _RepackContract())
+                for name, t in full.items():
+                    for e in range(E):
+                        getattr(layer, name).weight_loader(
+                            getattr(layer, name), t[e], name, None, expert_id=e
+                        )
+                _load(method, layer)
             self.assertIsInstance(method.store, ExclusiveHostExpertStore)
             for name in ("w13_weight", "w2_weight"):
                 self.assertEqual(method.store.host[name].shape[0], E - K)

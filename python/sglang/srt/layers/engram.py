@@ -834,6 +834,9 @@ class _HostTable:
         self.nbytes = nbytes
         self.group = group
         self.dirty = False
+        self._is_pinned = False
+        self._evicted = False
+        self._nvme_cache_path: Optional[str] = None
         per_node = replication == EngramReplication.PER_NODE
         if per_node:
             self.fd = self._open_shared_fd(nbytes, name)
@@ -866,6 +869,7 @@ class _HostTable:
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+        self._is_pinned = True
         self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
@@ -938,6 +942,101 @@ class _HostTable:
             )
         else:
             logger.info(msg)
+
+    def offload_to_nvme_cache(self, cache_dir: str, label: str) -> int:
+        """Optional fast-NVMe sleep offload: cache table once on NVMe, unpin and
+        MADV_DONTNEED physical RAM while preserving virtual address / views."""
+        if self._evicted or self.replication == EngramReplication.PER_NODE:
+            return 0
+        import hashlib
+
+        from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+            madvise_dontneed,
+            reserve_cache_file_or_skip,
+            write_host_bytes_to_file,
+        )
+
+        h = hashlib.sha256()
+        try:
+            m = get_model()
+            p = get_parallel()
+            mp = str(getattr(m, "model_path", ""))
+            h.update(f"{mp}:{label}:{self.nbytes}:pp{p.pp_rank}:tp{p.tp_rank}".encode())
+            cfg_path = os.path.join(mp, "config.json")
+            if os.path.isfile(cfg_path):
+                st = os.stat(cfg_path)
+                h.update(f":{st.st_size}:{int(st.st_mtime)}".encode())
+        except Exception:
+            h.update(f"{label}:{self.nbytes}:{os.getpid()}".encode())
+
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_path = os.path.join(cache_dir, f"engram_{h.hexdigest()[:20]}.bin")
+        t0 = time.monotonic()
+        reserved = reserve_cache_file_or_skip(cache_dir, cache_path, self.nbytes)
+        if reserved is None:
+            logger.warning(
+                "Engram sleep offload skipped for %s: needs %.2f GiB on %s (insufficient free disk).",
+                label,
+                self.nbytes / (1 << 30),
+                cache_dir,
+            )
+            return 0
+        already_cached = reserved == ""
+        if not already_cached:
+            write_host_bytes_to_file(
+                cache_path, self.bytes, preallocated_tmp=reserved
+            )
+
+        if self._is_pinned:
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+            rc = int(torch.cuda.cudart().cudaHostUnregister(self.bytes.data_ptr()))
+            if rc != 0:
+                logger.warning("engram host table cudaHostUnregister failed: %d", rc)
+            self._is_pinned = False
+        madvise_dontneed(self.bytes.data_ptr(), self.nbytes)
+        self._nvme_cache_path = cache_path
+        self._evicted = True
+        logger.info(
+            "Engram sleep offload %s: freed %.2f GiB host RAM (cache_hit=%s, elapsed=%.2fs)",
+            label,
+            self.nbytes / (1 << 30),
+            already_cached,
+            time.monotonic() - t0,
+        )
+        return self.nbytes
+
+    def restore_from_nvme_cache(self) -> None:
+        """Restore an evicted Engram host table from NVMe cache into the same mapping."""
+        if not self._evicted or not self._nvme_cache_path:
+            return
+        from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+            madvise_hugepage,
+            read_file_into_host_bytes,
+        )
+
+        t0 = time.monotonic()
+        madvise_hugepage(self.bytes.data_ptr(), self.nbytes)
+        read_file_into_host_bytes(self._nvme_cache_path, self.bytes)
+        mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+        if huge_kb < mapped_kb * 0.98:
+            self._collapse()
+            mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+        err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), self.nbytes, 0)
+        if int(err) != 0:
+            raise RuntimeError(
+                f"engram host table cudaHostRegister({self.nbytes} bytes) on wake failed: {err}"
+            )
+        self._is_pinned = True
+        self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
+        self._evicted = False
+        pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
+        logger.info(
+            "Engram wake restore: %.2f GiB restored (%.0f%% huge pages, elapsed=%.2fs)",
+            self.nbytes / (1 << 30),
+            pct,
+            time.monotonic() - t0,
+        )
 
 
 class _PeerShards:

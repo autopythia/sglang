@@ -1181,9 +1181,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.online_c128_state_num_req_slots = c128_state_pool_size
         self.online_c128_mtp_pending_seq_lens: Optional[torch.Tensor] = None
         if ONLINE_C128 and envs.SGLANG_EXPERIMENTAL_ONLINE_C128_MTP.get():
-            self.online_c128_mtp_pending_seq_lens = torch.empty(
-                self.online_c128_state_num_req_slots, dtype=torch.int64, device=device
-            )
+            with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+                self.online_c128_mtp_pending_seq_lens = torch.empty(
+                    self.online_c128_state_num_req_slots, dtype=torch.int64, device=device
+                )
 
         # Determine this PP stage's absolute layer range
         if (
@@ -1349,9 +1350,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 if self.custom_mem_pool
                 else nullcontext()
             ):
-                self.swa_valid_from = torch.zeros(
-                    self.num_req_slots, dtype=torch.int64, device=device
-                )
+                with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+                    self.swa_valid_from = torch.zeros(
+                        self.num_req_slots, dtype=torch.int64, device=device
+                    )
 
         if self.request_window is not None:
             swa_storage = "request_window"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import is_dataclass, replace
 from types import SimpleNamespace
@@ -68,6 +68,24 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _memory_saver_adapter():
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+    try:
+        enable = bool(get_exec().features.enable_memory_saver)
+    except Exception:
+        enable = False
+    return TorchMemorySaverAdapter.create(enable=enable)
+
+
+def _weights_cpu_backup_enabled() -> bool:
+    try:
+        return bool(get_exec().features.enable_weights_cpu_backup)
+    except Exception:
+        return False
+
 
 _SUPPRESS_PAGED_EXPERTS: ContextVar[bool] = ContextVar(
     "_suppress_paged_experts", default=False
@@ -162,14 +180,40 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.intermediate_size = intermediate_size_per_partition
         self.params_dtype = params_dtype
         self.native_loader = extra.get("weight_loader")
-        self.base_method.create_weights(
-            layer=layer,
-            num_experts=self.num_resident,
-            hidden_size=hidden_size,
-            intermediate_size_per_partition=intermediate_size_per_partition,
-            params_dtype=params_dtype,
-            **extra,
-        )
+        adapter = _memory_saver_adapter()
+        if adapter.enabled:
+            from sglang.srt.constants import GPU_MEMORY_TYPE_PAGED_EXPERTS
+
+            # Under auto_size, these K = top_k slot tables are temporary and freed during
+            # sizing.py; keep them outside torch_memory_saver. Under fixed K, place the
+            # permanent slot tables under GPU_MEMORY_TYPE_PAGED_EXPERTS (backed up by
+            # PagedExpertsSleepManager instead of unbounded RAM).
+            with adapter.disable():
+                inner_ctx = (
+                    nullcontext()
+                    if self.auto_size
+                    else adapter.region(
+                        GPU_MEMORY_TYPE_PAGED_EXPERTS, enable_cpu_backup=False
+                    )
+                )
+                with inner_ctx:
+                    self.base_method.create_weights(
+                        layer=layer,
+                        num_experts=self.num_resident,
+                        hidden_size=hidden_size,
+                        intermediate_size_per_partition=intermediate_size_per_partition,
+                        params_dtype=params_dtype,
+                        **extra,
+                    )
+        else:
+            self.base_method.create_weights(
+                layer=layer,
+                num_experts=self.num_resident,
+                hidden_size=hidden_size,
+                intermediate_size_per_partition=intermediate_size_per_partition,
+                params_dtype=params_dtype,
+                **extra,
+            )
         # The loader follows the base method's weight layout, as it would without paging.
         layer.weight_load_method = self.base_method
         layer._derived_weight_cache_error = (
@@ -360,9 +404,11 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         # back; between the weights, it would leave holes the slots cannot use. The executors
         # are built once, for the final K (``materialize``).
         device = getattr(layer, next(iter(self.store.host))).device
-        slab, self._slot_pool = pooled_empty(
-            _slot_table_bytes(self, self.num_resident), device
-        )
+        adapter = _memory_saver_adapter()
+        with adapter.disable() if adapter.enabled else nullcontext():
+            slab, self._slot_pool = pooled_empty(
+                _slot_table_bytes(self, self.num_resident), device
+            )
         self._place(layer, self.num_resident, slab, 0)
 
     def release_slots(self, layer) -> None:
@@ -380,7 +426,19 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self._set_num_slots(layer, num_resident)
         self.contract.resize(layer, num_resident)
         self._create_runner(layer)
-        self._build(layer)
+        adapter = _memory_saver_adapter()
+        if adapter.enabled:
+            from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+
+            # Keep DeviceResidency and gather pointer tables inside WEIGHTS so they
+            # are backed up & restored at identical CUDA VMM virtual addresses.
+            with adapter.region(
+                GPU_MEMORY_TYPE_WEIGHTS,
+                enable_cpu_backup=_weights_cpu_backup_enabled(),
+            ):
+                self._build(layer)
+        else:
+            self._build(layer)
         return offset
 
     def _set_num_slots(self, layer, num_slots: int) -> None:
@@ -774,7 +832,6 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     if num_resident is None:
         # These bind the slot tables before auto sizes them, or allocate them elsewhere.
         for flag, enabled in (
-            ("--enable-memory-saver", get_exec().features.enable_memory_saver),
             ("--enable-lora", get_lora().enable_lora),
             ("--enable-nvidia-megakernel", get_exec().kernel.enable_nvidia_megakernel),
         ):
@@ -798,6 +855,30 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         )
     if problems:
         raise RuntimeError("Paged experts: " + "; ".join(problems))
+
+
+def register_fixed_k_sleep_manager(model) -> None:
+    """Register fixed-K paged expert GPU slot tensors with PagedExpertsSleepManager."""
+    from sglang.srt.layers.moe.paged_experts.sleep_spill import (
+        register_paged_experts_sleep_manager,
+    )
+
+    layers = [
+        m
+        for m in model.modules()
+        if isinstance(getattr(m, "quant_method", None), PagedExpertsMoEMethod)
+        and not m.quant_method.auto_size
+    ]
+    if not layers:
+        return
+    slabs = []
+    for layer in layers:
+        meth = layer.quant_method
+        if meth.store is not None:
+            for name in meth.store.host:
+                slabs.append(getattr(layer, name).data)
+    if slabs:
+        register_paged_experts_sleep_manager(model, layers, slabs)
 
 
 def _router_top_k(layer) -> int:

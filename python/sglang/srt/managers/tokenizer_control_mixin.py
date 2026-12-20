@@ -81,6 +81,8 @@ from sglang.srt.managers.io_struct import (
     ResumeMemoryOccupationReqOutput,
     RpcReqInput,
     RpcReqOutput,
+    SleepReqInput,
+    WakeUpReqInput,
     ScaleElasticEPReqOutput,
     SendWeightsToRemoteInstanceReqInput,
     SendWeightsToRemoteInstanceReqOutput,
@@ -926,7 +928,86 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        await self.resume_memory_occupation_communicator(obj)
+        results = await self.resume_memory_occupation_communicator(obj)
+        if results and hasattr(results[0], "success"):
+            success, message = FanOutCommunicator.merge_results(results)
+            if not success:
+                raise RuntimeError(message)
+
+    async def sleep(
+        self: TokenizerManager,
+        obj: SleepReqInput,
+        request: Optional[fastapi.Request] = None,
+    ) -> Dict[str, Any]:
+        """Pause generation and release GPU memory occupation atomically."""
+        from sglang.srt.constants import GPU_MEMORY_ALL_TYPES
+
+        self.auto_create_handle_loop()
+        async with self.sleep_lock:
+            if self._sleep_state.get("is_sleeping"):
+                return {
+                    "status": "already_sleeping",
+                    **self._sleep_state,
+                }
+            mode = obj.mode
+            pause_mode = "in_place" if mode == "keep" else mode
+            keep_kv_cache = mode == "keep"
+            tags = list(obj.tags) if obj.tags else list(GPU_MEMORY_ALL_TYPES)
+            await self.pause_generation(PauseGenerationReqInput(mode=pause_mode))
+            try:
+                await self.release_memory_occupation(
+                    ReleaseMemoryOccupationReqInput(
+                        tags=tags, keep_kv_cache=keep_kv_cache
+                    ),
+                    request,
+                )
+            except Exception:
+                # Roll back the pause so the server stays responsive if release fails.
+                await self.continue_generation(
+                    ContinueGenerationReqInput(torch_empty_cache=False)
+                )
+                raise
+            self._sleep_state = {
+                "is_sleeping": True,
+                "mode": mode,
+                "tags": tags,
+            }
+            return {"status": "sleeping", **self._sleep_state}
+
+    async def wake_up(
+        self: TokenizerManager,
+        obj: WakeUpReqInput,
+        request: Optional[fastapi.Request] = None,
+    ) -> Dict[str, Any]:
+        """Resume GPU memory occupation and continue generation atomically."""
+        self.auto_create_handle_loop()
+        async with self.sleep_lock:
+            if not self._sleep_state.get("is_sleeping"):
+                return {
+                    "status": "not_sleeping",
+                    **self._sleep_state,
+                }
+            tags = obj.tags if obj.tags else self._sleep_state.get("tags") or None
+            await self.resume_memory_occupation(
+                ResumeMemoryOccupationReqInput(tags=tags), request
+            )
+            await self.continue_generation(
+                ContinueGenerationReqInput(torch_empty_cache=False)
+            )
+            self._sleep_state = {
+                "is_sleeping": False,
+                "mode": None,
+                "tags": [],
+            }
+            return {"status": "awake", **self._sleep_state}
+
+    async def is_sleeping(self: TokenizerManager) -> Dict[str, Any]:
+        return {
+            "is_sleeping": bool(self._sleep_state.get("is_sleeping", False)),
+            "mode": self._sleep_state.get("mode"),
+            "paused": bool(self.is_pause),
+            "tags": list(self._sleep_state.get("tags", [])),
+        }
 
     async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
         self.auto_create_handle_loop()
